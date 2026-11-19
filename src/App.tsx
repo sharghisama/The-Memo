@@ -1525,7 +1525,8 @@ export default function App() {
                             type="button"
                             disabled={isExportingPdf}
                             onClick={() => void handleExportPdf()}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                            style={{ fontSize: '11.5px' }}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                           >
                             {isExportingPdf ? (
                               <>
@@ -1544,7 +1545,8 @@ export default function App() {
                             type="button"
                             disabled={isExporting}
                             onClick={() => void handleExportWord()}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                            style={{ fontSize: '12.5px' }}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                           >
                             {isExporting ? (
                               <>
@@ -1562,7 +1564,8 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => handlePrintDocument()}
-                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                            style={{ fontSize: '12.5px' }}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
                           >
                             <Printer className="w-3.5 h-3.5" />
                             چاپ سند
@@ -1733,7 +1736,8 @@ export default function App() {
                       type="button"
                       disabled={isExportingPdf}
                       onClick={() => void handleExportPdf()}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                      style={{ fontSize: '11.5px' }}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                     >
                       {isExportingPdf ? (
                         <>
@@ -1752,7 +1756,8 @@ export default function App() {
                       type="button"
                       disabled={isExporting}
                       onClick={() => void handleExportWord()}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                      style={{ fontSize: '12.5px' }}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                     >
                       {isExporting ? (
                         <>
@@ -1770,7 +1775,8 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handlePrintDocument()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                      style={{ fontSize: '12.5px' }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
                     >
                       <Printer className="w-3.5 h-3.5" />
                       چاپ سند

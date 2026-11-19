@@ -568,7 +568,8 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
                   setSelectedSmartTarget(e.target.value as SmartConvertTarget);
                   setParseError(null);
                 }}
-                className="w-full appearance-none rounded-md border border-slate-300 bg-slate-50/70 pr-2.5 pl-7 py-1.5 text-xs font-semibold text-slate-900 hover:border-blue-400 focus:border-blue-600 focus:bg-white focus:outline-none transition-colors"
+                style={{ fontSize: '11.5px' }}
+                className="w-full appearance-none rounded-md border border-slate-300 bg-slate-50/70 pr-2.5 pl-7 py-1.5 font-semibold text-slate-900 hover:border-blue-400 focus:border-blue-600 focus:bg-white focus:outline-none transition-colors"
               >
                 <option value="all">کل صورت‌جلسه</option>
                 {SMART_CONVERT_TOPICS.map((topic) => (
@@ -872,6 +873,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           value={data.summary}
           onChange={(e) => handlePersianDigitInput(e, (val) => updateField('summary', val))}
           rows={4}
+          style={{ height: '224.239px' }}
           className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 focus:border-blue-600 focus:outline-none"
         />
       </section>
