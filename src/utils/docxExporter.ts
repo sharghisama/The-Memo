@@ -82,18 +82,23 @@ function getMarginMm(margins: TemplateConfig['margins']): number {
 
 async function dataUrlToPngBytes(
   dataUrl: string,
-  targetHeightPx: number
+  targetHeightPx: number,
+  maxWidthPx?: number
 ): Promise<{ data: Uint8Array; width: number; height: number } | null> {
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       try {
-        const naturalW = img.naturalWidth || 120;
-        const naturalH = img.naturalHeight || 120;
+        const naturalW = img.naturalWidth || img.width || 120;
+        const naturalH = img.naturalHeight || img.height || 120;
         const scale = 2; // render at 2x for crisp print quality
-        const outH = Math.max(24, targetHeightPx);
-        const outW = Math.round((naturalW / naturalH) * outH);
+        let outH = Math.max(24, targetHeightPx);
+        let outW = Math.max(16, Math.round((naturalW / naturalH) * outH));
+        if (maxWidthPx && outW > maxWidthPx) {
+          outW = Math.max(24, Math.floor(maxWidthPx));
+          outH = Math.max(16, Math.round((naturalH / naturalW) * outW));
+        }
         const canvas = document.createElement('canvas');
         canvas.width = outW * scale;
         canvas.height = outH * scale;
@@ -102,6 +107,8 @@ async function dataUrlToPngBytes(
           resolve(null);
           return;
         }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         canvas.toBlob((blob) => {
           if (!blob) {
@@ -176,7 +183,7 @@ function makeCellBorders(colorHex = 'CBD5E1') {
 export async function exportMinutesToDocx(
   data: MeetingMinutesData,
   config: TemplateConfig,
-  approvals?: MinutesApproval[]
+  _approvals?: MinutesApproval[]
 ): Promise<Blob> {
   const font = mapFontFamily(config.fontFamily);
   const baseHalfPt = config.fontSizePt * 2;
@@ -184,9 +191,20 @@ export async function exportMinutesToDocx(
   const lineSpacing = getLineSpacingTwip(config.lineSpacing);
   const pageMm = getPageDimensionsMm(config.pageSize);
   const marginMm = getMarginMm(config.margins);
+  const usableWidthMm = pageMm.width - marginMm * 2;
+  const usableWidthTwip = Math.round(convertMillimetersToTwip(usableWidthMm));
+  const usableWidthPx = usableWidthTwip / 15; // 1px at 96dpi = 15 twips
+  const isCenteredHeader = config.headerStyle === 'centered' || config.logoPosition === 'center';
+  const logoCellPadH = config.headerStyle === 'accent-bar' ? 100 : 40;
+  const logoCellPadV = config.headerStyle === 'accent-bar' ? 100 : 40;
+  const logoSafetyTwip = 180;
+  const maxLogoCellTwip = Math.floor(usableWidthTwip * 0.30);
+  const maxLogoWidthPx = isCenteredHeader
+    ? Math.floor(usableWidthPx * 0.60)
+    : Math.max(48, Math.floor((maxLogoCellTwip - logoCellPadH * 2 - logoSafetyTwip) / 15));
 
   const logoPng = config.logoDataUrl
-    ? await dataUrlToPngBytes(config.logoDataUrl, config.logoSize)
+    ? await dataUrlToPngBytes(config.logoDataUrl, config.logoSize, maxLogoWidthPx)
     : null;
 
   const makeSectionHeading = (title: string): Paragraph => {
@@ -244,10 +262,14 @@ export async function exportMinutesToDocx(
     metaLines.push(`پیوست: ${data.attachment}`);
   }
 
-  const makeLogoParagraph = (align: (typeof AlignmentType)[keyof typeof AlignmentType]) =>
+  const makeLogoParagraph = (
+    align: (typeof AlignmentType)[keyof typeof AlignmentType],
+    inTableCell = false
+  ) =>
     new Paragraph({
       alignment: align,
-      spacing: { after: 60 },
+      spacing: { before: 0, after: inTableCell ? 0 : 80 },
+      indent: { left: 0, right: 0, firstLine: 0 },
       children: logoPng
         ? [
             new ImageRun({
@@ -262,9 +284,9 @@ export async function exportMinutesToDocx(
         : [],
     });
 
-  if (config.headerStyle === 'centered' || config.logoPosition === 'center') {
+  if (isCenteredHeader) {
     if (logoPng) {
-      headerChildren.push(makeLogoParagraph(AlignmentType.CENTER));
+      headerChildren.push(makeLogoParagraph(AlignmentType.CENTER, false));
     }
     if (config.organizationName) {
       headerChildren.push(
@@ -373,23 +395,45 @@ export async function exportMinutesToDocx(
 
     const shadingFill = config.headerStyle === 'accent-bar' ? accent : undefined;
 
+    const requiredLogoCellTwip = logoPng
+      ? Math.ceil(logoPng.width * 15) + logoCellPadH * 2 + logoSafetyTwip
+      : 0;
+    const logoColTwip = logoPng
+      ? Math.min(
+          maxLogoCellTwip,
+          Math.max(Math.round(usableWidthTwip * 0.16), requiredLogoCellTwip)
+        )
+      : 0;
+    const remainingTwip = usableWidthTwip - logoColTwip;
+    const metaColTwip = Math.round(remainingTwip * 0.34);
+    const orgColTwip = remainingTwip - metaColTwip;
+
     const cells: TableCell[] = [];
+    const colWidths: number[] = [];
+
     if (config.logoPosition === 'right') {
       if (logoPng) {
+        colWidths.push(logoColTwip);
         cells.push(
           new TableCell({
-            width: { size: 16, type: WidthType.PERCENTAGE },
+            width: { size: logoColTwip, type: WidthType.DXA },
             verticalAlign: VerticalAlign.CENTER,
             shading: shadingFill ? { fill: shadingFill, type: ShadingType.CLEAR } : undefined,
-            margins: { top: 100, bottom: 100, left: 100, right: 120 },
+            margins: {
+              top: logoCellPadV,
+              bottom: logoCellPadV,
+              left: logoCellPadH,
+              right: logoCellPadH,
+            },
             borders: NO_BORDERS,
-            children: [makeLogoParagraph(AlignmentType.CENTER)],
+            children: [makeLogoParagraph(AlignmentType.CENTER, true)],
           })
         );
       }
+      colWidths.push(orgColTwip);
       cells.push(
         new TableCell({
-          width: { size: logoPng ? 52 : 68, type: WidthType.PERCENTAGE },
+          width: { size: orgColTwip, type: WidthType.DXA },
           verticalAlign: VerticalAlign.CENTER,
           shading: shadingFill ? { fill: shadingFill, type: ShadingType.CLEAR } : undefined,
           margins: { top: 100, bottom: 100, left: 100, right: 120 },
@@ -397,9 +441,10 @@ export async function exportMinutesToDocx(
           children: orgBlock.length ? orgBlock : [new Paragraph({ children: [] })],
         })
       );
+      colWidths.push(metaColTwip);
       cells.push(
         new TableCell({
-          width: { size: 32, type: WidthType.PERCENTAGE },
+          width: { size: metaColTwip, type: WidthType.DXA },
           verticalAlign: VerticalAlign.CENTER,
           shading: shadingFill ? { fill: shadingFill, type: ShadingType.CLEAR } : undefined,
           margins: { top: 100, bottom: 100, left: 120, right: 100 },
@@ -409,9 +454,10 @@ export async function exportMinutesToDocx(
       );
     } else {
       // Logo on left
+      colWidths.push(orgColTwip);
       cells.push(
         new TableCell({
-          width: { size: 52, type: WidthType.PERCENTAGE },
+          width: { size: orgColTwip, type: WidthType.DXA },
           verticalAlign: VerticalAlign.CENTER,
           shading: shadingFill ? { fill: shadingFill, type: ShadingType.CLEAR } : undefined,
           margins: { top: 100, bottom: 100, left: 100, right: 120 },
@@ -419,9 +465,10 @@ export async function exportMinutesToDocx(
           children: orgBlock.length ? orgBlock : [new Paragraph({ children: [] })],
         })
       );
+      colWidths.push(metaColTwip);
       cells.push(
         new TableCell({
-          width: { size: logoPng ? 32 : 48, type: WidthType.PERCENTAGE },
+          width: { size: metaColTwip, type: WidthType.DXA },
           verticalAlign: VerticalAlign.CENTER,
           shading: shadingFill ? { fill: shadingFill, type: ShadingType.CLEAR } : undefined,
           margins: { top: 100, bottom: 100, left: 100, right: 100 },
@@ -430,14 +477,20 @@ export async function exportMinutesToDocx(
         })
       );
       if (logoPng) {
+        colWidths.push(logoColTwip);
         cells.push(
           new TableCell({
-            width: { size: 16, type: WidthType.PERCENTAGE },
+            width: { size: logoColTwip, type: WidthType.DXA },
             verticalAlign: VerticalAlign.CENTER,
             shading: shadingFill ? { fill: shadingFill, type: ShadingType.CLEAR } : undefined,
-            margins: { top: 100, bottom: 100, left: 120, right: 100 },
+            margins: {
+              top: logoCellPadV,
+              bottom: logoCellPadV,
+              left: logoCellPadH,
+              right: logoCellPadH,
+            },
             borders: NO_BORDERS,
-            children: [makeLogoParagraph(AlignmentType.CENTER)],
+            children: [makeLogoParagraph(AlignmentType.CENTER, true)],
           })
         );
       }
@@ -445,7 +498,8 @@ export async function exportMinutesToDocx(
 
     headerChildren.push(
       new Table({
-        width: { size: 100, type: WidthType.PERCENTAGE },
+        width: { size: usableWidthTwip, type: WidthType.DXA },
+        columnWidths: colWidths,
         visuallyRightToLeft: true,
         layout: TableLayoutType.FIXED,
         borders: {
@@ -455,7 +509,7 @@ export async function exportMinutesToDocx(
               ? { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' }
               : { style: BorderStyle.SINGLE, size: 10, color: accent },
         },
-        rows: [new TableRow({ children: cells })],
+        rows: [new TableRow({ cantSplit: true, children: cells })],
       })
     );
   }
@@ -503,7 +557,9 @@ export async function exportMinutesToDocx(
       if (config.showMetaFields.location && data.location) {
         infoPairs.push(['محل برگزاری', data.location]);
       }
-      if (data.chairperson) infoPairs.push(['رئیس جلسه', data.chairperson]);
+      if (data.chairperson && data.chairperson.trim()) {
+        infoPairs.push(['رئیس جلسه', data.chairperson.trim()]);
+      }
       if (data.secretary) infoPairs.push(['دبیر جلسه', data.secretary]);
       if (config.showMetaFields.number && data.documentNumber) {
         infoPairs.push(['شماره صورت‌جلسه', data.documentNumber]);
@@ -902,23 +958,6 @@ export async function exportMinutesToDocx(
           sigRows.push(
             new TableRow({
               children: chunk.map((sig) => {
-                const sigEmail = normalizeEmail(sig.email || '');
-                const sigNameNorm = toPersianDigits(sig.name || '').replace(/\s+/g, ' ').trim();
-                const matchedApproval =
-                  approvals && sig.name
-                    ? approvals.find((a) => {
-                        if (sigEmail && a.email === sigEmail) return true;
-                        const appNameNorm = toPersianDigits(a.name || '').replace(/\s+/g, ' ').trim();
-                        return Boolean(sigNameNorm && appNameNorm && appNameNorm === sigNameNorm);
-                      })
-                    : undefined;
-
-                const statusText = approvals
-                  ? matchedApproval
-                    ? `تایید شده${matchedApproval.approvedAtLabel ? ` (${matchedApproval.approvedAtLabel})` : ''}`
-                    : 'منتظر تایید'
-                  : 'محل امضا';
-
                 return new TableCell({
                   width: { size: Math.floor(100 / cols), type: WidthType.PERCENTAGE },
                   borders: sig.name
@@ -956,15 +995,11 @@ export async function exportMinutesToDocx(
                           bidirectional: true,
                           alignment: AlignmentType.CENTER,
                           children: [
-                            rtlRun(statusText, {
+                            rtlRun('محل امضا', {
                               font,
                               sizeHalfPt: baseHalfPt - 4,
-                              bold: Boolean(matchedApproval),
-                              color: matchedApproval
-                                ? '047857'
-                                : approvals
-                                  ? 'B45309'
-                                  : '94A3B8',
+                              bold: false,
+                              color: '94A3B8',
                             }),
                           ],
                         }),
@@ -984,34 +1019,6 @@ export async function exportMinutesToDocx(
             rows: sigRows,
           })
         );
-
-        if (approvals && resolvedSignatories.length > 0) {
-          const approvedCount = resolvedSignatories.filter((sig) => {
-            const sigEmail = normalizeEmail(sig.email || '');
-            const sigNameNorm = toPersianDigits(sig.name || '').replace(/\s+/g, ' ').trim();
-            return approvals.find((a) => {
-              if (sigEmail && a.email === sigEmail) return true;
-              const appNameNorm = toPersianDigits(a.name || '').replace(/\s+/g, ' ').trim();
-              return Boolean(sigNameNorm && appNameNorm && appNameNorm === sigNameNorm);
-            });
-          }).length;
-
-          bodyChildren.push(
-            new Paragraph({
-              bidirectional: true,
-              alignment: AlignmentType.RIGHT,
-              spacing: { before: 140, after: 120 },
-              children: [
-                rtlRun(`وضعیت تاییدیه ها: ${toPersianDigits(approvedCount)} از ${toPersianDigits(resolvedSignatories.length)} نفر تایید کرده‌اند (نسخه به‌روزرسانی‌شده پس از تغییرات)`, {
-                  font,
-                  sizeHalfPt: baseHalfPt - 3,
-                  color: '475569',
-                  italics: true,
-                }),
-              ],
-            })
-          );
-        }
       }
     }
   }

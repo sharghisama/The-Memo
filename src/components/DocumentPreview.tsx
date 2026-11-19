@@ -1,7 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  History,
   Lock,
   MessageSquare,
   MessageSquarePlus,
@@ -12,12 +15,15 @@ import {
 } from 'lucide-react';
 import { computeApprovalQuorum, normalizeEmail } from '../firebase/schemas';
 import type {
+  Attendee,
   CommentSectionKey,
   MeetingMinutesData,
   MinutesApproval,
+  MinutesChangeLog,
   MinutesComment,
   MinutesStatus,
   ParticipantInfo,
+  Signatory,
   TemplateConfig,
 } from '../types/minutes';
 import { handlePersianDigitInput, toPersianDigits } from '../utils/persianNumbers';
@@ -29,13 +35,20 @@ export interface DocumentCollaborationContext {
   currentUserUid: string;
   currentUserEmail: string;
   isChairperson: boolean;
+  chairpersonEmail?: string;
   chairpersonName: string;
   createdAtLabel: string;
   closedAtLabel: string;
   closedByName: string;
   participants: ParticipantInfo[];
+  participantEmails?: string[];
+  savedAttendees?: Attendee[];
+  savedSignatories?: Signatory[];
+  hasUnsavedAttendanceChanges?: boolean;
   comments: MinutesComment[];
   approvals: MinutesApproval[];
+  changeLogs?: MinutesChangeLog[];
+  isLoadingApprovals?: boolean;
   onAddComment: (sectionKey: CommentSectionKey, text: string) => Promise<void>;
   onDeleteComment: (commentId: string) => Promise<void>;
   onApproveMinutes: () => Promise<void>;
@@ -109,15 +122,43 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
+  const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
   const [closing, setClosing] = useState(false);
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [changeLogExpanded, setChangeLogExpanded] = useState(false);
+  const articleRef = useRef<HTMLElement | null>(null);
+  const [articleHeight, setArticleHeight] = useState<number>(0);
+
+  useEffect(() => {
+    setConfirmApproveOpen(false);
+    setConfirmCloseOpen(false);
+    setActionError(null);
+    setChangeLogExpanded(false);
+  }, [collaboration?.minutesId]);
 
   const dims = PAGE_DIMENSION_MAP[config.pageSize];
   const paddingPx = MARGIN_PX_MAP[config.margins];
   const fontClass = FONT_CLASS_MAP[config.fontFamily];
   const lineHeight = LINE_HEIGHT_MAP[config.lineSpacing];
   const baseFontPx = Math.round(config.fontSizePt * 1.333);
+
+  useLayoutEffect(() => {
+    const el = articleRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const nextHeight = el.offsetHeight;
+      setArticleHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    };
+
+    measure();
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [dims.widthPx, paddingPx, baseFontPx, lineHeight, config.pageBorder]);
 
   const borderStyle: React.CSSProperties =
     config.pageBorder === 'double'
@@ -160,12 +201,31 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
       )
     : undefined;
 
+  const effectiveQuorumAttendees = collaboration?.savedAttendees ?? data.attendees;
+  const effectiveQuorumSignatories = collaboration?.savedSignatories ?? data.signatories;
+
   const approvalQuorum = canInteractShared
     ? computeApprovalQuorum(
-        collaboration!.participants.map((p) => p.email),
-        collaboration!.approvals.map((a) => a.email)
+        effectiveQuorumAttendees,
+        collaboration!.approvals,
+        collaboration!.participants,
+        effectiveQuorumSignatories
       )
     : null;
+
+  const absentAttendeesCount = canInteractShared
+    ? (effectiveQuorumAttendees || []).filter(
+        (att) =>
+          Boolean((att.name && att.name.trim()) || (att.email && att.email.trim())) &&
+          (att.status === 'absent' || (!att.status && att.present === false))
+      ).length
+    : 0;
+
+  const isChairpersonEligibleInQuorum = Boolean(
+    approvalQuorum &&
+      normalizedMyEmail &&
+      approvalQuorum.presentEntries.some((entry) => entry.email === normalizedMyEmail)
+  );
 
   const findApprovalForSignatory = (sig: { name: string; email?: string }) => {
     if (!canInteractShared) return undefined;
@@ -200,6 +260,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
     setApproving(true);
     try {
       await collaboration.onApproveMinutes();
+      setConfirmApproveOpen(false);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'خطا در ثبت تاییدیه');
     } finally {
@@ -528,7 +589,9 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
     infoPairs.push(['ساعت جلسه', [data.startTime, data.endTime].filter(Boolean).join(' الی ')]);
   }
   if (config.showMetaFields.location && data.location) infoPairs.push(['محل برگزاری', data.location]);
-  if (data.chairperson) infoPairs.push(['رئیس جلسه', data.chairperson]);
+  if (data.chairperson && data.chairperson.trim()) {
+    infoPairs.push(['رئیس جلسه', data.chairperson.trim()]);
+  }
   if (data.secretary) infoPairs.push(['دبیر جلسه', data.secretary]);
   if (config.showMetaFields.number && data.documentNumber) {
     infoPairs.push(['شماره صورت‌جلسه', data.documentNumber]);
@@ -563,16 +626,30 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
     .replace(/\r?\n/g, ' ');
   const printFooterPrefix = printFooterEscaped ? `${printFooterEscaped}   |   ` : '';
 
+  const changeLogs = collaboration?.changeLogs || [];
+  const scaledFrameWidthPx = Math.round(dims.widthPx * zoom);
+
   return (
-    <div
-      className="print-zoom-shell origin-top transition-transform duration-150"
-      style={{
-        transform: `scale(${zoom})`,
-        width: `${dims.widthPx}px`,
-        marginBottom: `${(zoom - 1) * dims.minHeightPx}px`,
-      }}
-    >
-      <style media="print">{`
+    <div className="flex flex-col items-center">
+      <div
+        dir="ltr"
+        className="print-zoom-frame relative shrink-0"
+        style={{
+          width: `${scaledFrameWidthPx}px`,
+          height: articleHeight > 0 ? `${Math.ceil(articleHeight * zoom)}px` : undefined,
+        }}
+      >
+      <div
+        className="print-zoom-shell origin-top-left transition-transform duration-150"
+        style={{
+          position: articleHeight > 0 ? 'absolute' : 'relative',
+          top: 0,
+          left: 0,
+          transform: `scale(${zoom})`,
+          width: `${dims.widthPx}px`,
+        }}
+      >
+        <style media="print">{`
         @page {
           size: ${config.pageSize};
           margin: ${printOuterMargin}mm ${printOuterMargin}mm ${printBottomMargin}mm ${printOuterMargin}mm;
@@ -586,21 +663,21 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
           }
         }
       `}</style>
-      <article
-        dir="rtl"
-        className={`print-sheet bg-white text-slate-900 shadow-[0_6px_30px_rgba(15,23,42,0.08)] border border-slate-200 flex flex-col justify-between ${fontClass}`}
-        style={{
-          width: `${dims.widthPx}px`,
-          minHeight: `${dims.minHeightPx}px`,
-          padding: `${paddingPx}px`,
-          fontSize: `${baseFontPx}px`,
-          lineHeight,
-        }}
-      >
-        <div
-          className="print-sheet-inner flex-1 flex flex-col"
-          style={config.pageBorder !== 'none' ? { ...borderStyle, padding: '22px' } : undefined}
+        <article
+          ref={articleRef}
+          dir="rtl"
+          className={`print-sheet bg-white text-slate-900 shadow-[0_6px_30px_rgba(15,23,42,0.08)] border border-slate-200 flex flex-col ${fontClass}`}
+          style={{
+            width: `${dims.widthPx}px`,
+            padding: `${paddingPx}px`,
+            fontSize: `${baseFontPx}px`,
+            lineHeight,
+          }}
         >
+          <div
+            className="print-sheet-inner flex flex-col"
+            style={config.pageBorder !== 'none' ? { ...borderStyle, padding: '22px' } : undefined}
+          >
           {renderHeader()}
 
           <div className="relative flex items-center justify-center mb-3.5">
@@ -830,7 +907,8 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                         id: `part-${idx}`,
                         name: p.name || p.email,
                         role:
-                          normalizeEmail(p.email) === normalizeEmail(collaboration?.chairpersonName)
+                          collaboration?.chairpersonEmail &&
+                          normalizeEmail(p.email) === normalizeEmail(collaboration.chairpersonEmail)
                             ? 'رئیس جلسه'
                             : 'عضو جلسه',
                         email: p.email,
@@ -846,7 +924,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                         return (
                           <div
                             key={sig.id}
-                            className={`border p-3 text-center flex flex-col justify-between min-h-[108px] ${
+                            className={`print-sig-card border p-3 text-center flex flex-col justify-between min-h-[108px] ${
                               matchedApproval
                                 ? 'border-emerald-300 bg-emerald-50/30'
                                 : 'border-slate-200'
@@ -876,24 +954,38 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                               >
                                 {matchedApproval ? (
                                   <>
-                                    <div className="inline-flex items-center justify-center gap-1 font-bold text-emerald-700">
+                                    <div className="no-print inline-flex items-center justify-center gap-1 font-bold text-emerald-700">
                                       <CheckCircle2 className="w-3.5 h-3.5" />
                                       <span>تایید شده</span>
                                     </div>
                                     {matchedApproval.approvedAtLabel && (
                                       <div
-                                        className="text-slate-500"
+                                        className="no-print text-slate-500"
                                         style={{ fontSize: `${Math.max(9, baseFontPx - 5)}px` }}
                                       >
                                         {toPersianDigits(matchedApproval.approvedAtLabel)}
                                       </div>
                                     )}
+                                    <div
+                                      className="print-only text-slate-400 pt-2"
+                                      style={{ fontSize: `${baseFontPx - 4}px` }}
+                                    >
+                                      محل امضا
+                                    </div>
                                   </>
                                 ) : (
-                                  <div className="inline-flex items-center justify-center gap-1 font-medium text-amber-700">
-                                    <Clock className="w-3.5 h-3.5" />
-                                    <span>منتظر تایید</span>
-                                  </div>
+                                  <>
+                                    <div className="no-print inline-flex items-center justify-center gap-1 font-medium text-amber-700">
+                                      <Clock className="w-3.5 h-3.5" />
+                                      <span>منتظر تایید</span>
+                                    </div>
+                                    <div
+                                      className="print-only text-slate-400 pt-2"
+                                      style={{ fontSize: `${baseFontPx - 4}px` }}
+                                    >
+                                      محل امضا
+                                    </div>
+                                  </>
                                 )}
                               </div>
                             ) : (
@@ -927,16 +1019,20 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                   <div className="text-[11px] text-slate-600 tabular-nums">
                     {[
                       `${toPersianDigits(
-                        approvalQuorum ? approvalQuorum.approvedCount : collaboration.approvals.length
+                        approvalQuorum ? approvalQuorum.approvedCount : 0
                       )} از ${toPersianDigits(
-                        approvalQuorum
-                          ? approvalQuorum.totalParticipants
-                          : collaboration.participants.length
-                      )} عضو تایید کرده‌اند`,
-                      !isClosed && approvalQuorum && approvalQuorum.totalParticipants > 0
-                        ? `حداقل نصاب بستن (دوسوم): ${toPersianDigits(
+                        approvalQuorum ? approvalQuorum.totalPresent : 0
+                      )} عضو حاضر تایید کرده‌اند`,
+                      !isClosed && approvalQuorum && approvalQuorum.totalPresent > 0
+                        ? `حداقل نصاب بستن (دوسوم حاضرین): ${toPersianDigits(
                             approvalQuorum.requiredApprovals
                           )} نفر`
+                        : '',
+                      absentAttendeesCount > 0
+                        ? `${toPersianDigits(absentAttendeesCount)} عضو غایب (خارج از حد نصاب)`
+                        : '',
+                      !isClosed && !collaboration.chairpersonEmail
+                        ? 'رئیس جلسه: هنوز تعیین نشده'
                         : '',
                       collaboration.createdAtLabel
                         ? `ایجاد: ${toPersianDigits(collaboration.createdAtLabel)}`
@@ -958,33 +1054,9 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                 )}
               </div>
 
-              {/* Participant Approval Status Summary List */}
-              {collaboration.participants.length > 0 && (
-                <div className="rounded-md border border-slate-200 bg-white divide-y divide-slate-100 px-3">
-                  {collaboration.participants.map((p) => {
-                    const app = collaboration.approvals.find((a) => a.email === p.email);
-                    return (
-                      <div
-                        key={p.email}
-                        className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
-                      >
-                        <span className="font-medium text-slate-800 truncate">
-                          {toPersianDigits(p.name || p.email)}
-                        </span>
-                        {app ? (
-                          <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 shrink-0 tabular-nums">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            تایید شده{app.approvedAtLabel ? ` (${toPersianDigits(app.approvedAtLabel)})` : ''}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 font-medium text-amber-700 shrink-0">
-                            <Clock className="w-3.5 h-3.5" />
-                            منتظر تایید
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
+              {collaboration.hasUnsavedAttendanceChanges && !isClosed && (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+                  تغییرات وضعیت حضور و غیاب هنوز ذخیره نشده‌اند؛ برای اعمال در محاسبه حد نصاب، ابتدا روی دکمه «ذخیره» کلیک کنید.
                 </div>
               )}
 
@@ -1003,16 +1075,42 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                       شما این صورت‌جلسه را تایید کرده‌اید (ثبت دائم و غیرقابل تغییر)
                     </span>
                   </div>
+                ) : confirmApproveOpen ? (
+                  <div className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2">
+                    <span className="text-[11px] font-medium text-emerald-950">
+                      تایید شما به‌صورت دائم ثبت می‌شود و پس از ثبت قابل لغو یا تغییر نخواهد بود. آیا از تایید نهایی این صورت‌جلسه مطمئن هستید؟
+                    </span>
+                    <button
+                      type="button"
+                      disabled={approving}
+                      onClick={() => void handleApproveClick()}
+                      className="inline-flex items-center gap-1 rounded bg-emerald-700 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      {approving ? 'در حال ثبت...' : 'بله، تایید نهایی شود'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={approving}
+                      onClick={() => setConfirmApproveOpen(false)}
+                      className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      انصراف
+                    </button>
+                  </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       type="button"
                       disabled={approving}
-                      onClick={() => void handleApproveClick()}
+                      onClick={() => {
+                        setActionError(null);
+                        setConfirmApproveOpen(true);
+                      }}
                       className="inline-flex items-center gap-2 rounded-md bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
                     >
                       <ShieldCheck className="w-4 h-4" />
-                      {approving ? 'در حال ثبت تاییدیه...' : 'این صورت‌جلسه مورد تایید من است'}
+                      این صورت‌جلسه مورد تایید من است
                     </button>
                     {isClosed && (
                       <span className="text-[11px] text-slate-600">
@@ -1025,7 +1123,16 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                 {/* Chairperson Final Close Action (requires at least 2/3 participant approvals) */}
                 {collaboration.isChairperson && !isClosed && (
                   <div className="flex flex-col items-start sm:items-end gap-1.5">
-                    {approvalQuorum && !approvalQuorum.canClose ? (
+                    {collaboration.isLoadingApprovals ? (
+                      <button
+                        type="button"
+                        disabled
+                        className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-400 cursor-not-allowed"
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        در حال بررسی حد نصاب تاییدیه‌ها...
+                      </button>
+                    ) : !approvalQuorum || !approvalQuorum.canClose ? (
                       <>
                         <button
                           type="button"
@@ -1035,12 +1142,29 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                           <Lock className="w-3.5 h-3.5" />
                           تایید نهایی و بستن صورت‌جلسه (رئیس جلسه)
                         </button>
-                        <span className="text-[11px] font-medium text-amber-800 tabular-nums">
-                          برای بستن صورت‌جلسه تایید حداقل دوسوم اعضا (
-                          {toPersianDigits(approvalQuorum.requiredApprovals)} از{' '}
-                          {toPersianDigits(approvalQuorum.totalParticipants)} نفر) لازم است —{' '}
-                          {toPersianDigits(approvalQuorum.remainingApprovals)} تایید دیگر باقی مانده.
-                        </span>
+                        {approvalQuorum && (
+                          <span className="text-[11px] font-medium text-amber-800 tabular-nums">
+                            {approvalQuorum.totalPresent === 0
+                              ? 'هیچ عضو حاضری در فهرست حضار جلسه ثبت نشده است؛ وضعیت حضور اعضا را در تب «اعضای جلسه» مشخص و ذخیره کنید.'
+                              : `برای بستن صورت‌جلسه تایید حداقل دوسوم حضار جلسه (${toPersianDigits(
+                                  approvalQuorum.requiredApprovals
+                                )} از ${toPersianDigits(
+                                  approvalQuorum.totalPresent
+                                )} نفر حاضر) لازم است — ${toPersianDigits(
+                                  approvalQuorum.remainingApprovals
+                                )} تایید دیگر باقی مانده.`}
+                          </span>
+                        )}
+                        {!myApproval &&
+                          approvalQuorum &&
+                          approvalQuorum.totalPresent > 0 &&
+                          isChairpersonEligibleInQuorum && (
+                            <span className="text-[11px] text-slate-600">
+                              {approvalQuorum.remainingApprovals === 1
+                                ? 'شما هنوز تاییدیه خود را ثبت نکرده‌اید؛ با کلیک روی «این صورت‌جلسه مورد تایید من است»، حد نصاب تکمیل و دکمه بستن فعال می‌شود.'
+                                : 'توجه: رای شما به‌عنوان عضو حاضر و رئیس جلسه نیز در حد نصاب دوسوم محاسبه می‌شود.'}
+                            </span>
+                          )}
                       </>
                     ) : confirmCloseOpen ? (
                       <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2">
@@ -1080,7 +1204,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
           )}
 
           <footer
-            className="no-print mt-auto pt-4 border-t border-slate-200 text-center text-slate-500 tabular-nums"
+            className="no-print mt-8 pt-4 border-t border-slate-200 text-center text-slate-500 tabular-nums"
             style={{ fontSize: `${Math.max(10, baseFontPx - 3)}px` }}
           >
             {toPersianDigits(
@@ -1089,6 +1213,69 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
           </footer>
         </div>
       </article>
+      </div>
+    </div>
+
+      {/* Collapsible Ultra-Small Audit Change Log Below Live Preview (Non-Template Changes Only) */}
+      {canInteractShared && collaboration && (
+        <div
+          dir="rtl"
+          className="no-print mt-3 font-vazirmatn"
+          style={{ width: `${scaledFrameWidthPx}px`, maxWidth: '100%' }}
+        >
+          <div className="rounded-md border border-slate-200/90 bg-white/80 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setChangeLogExpanded((prev) => !prev)}
+              className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition-colors"
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
+                <History className="w-3 h-3 text-slate-400 shrink-0" />
+                <span>تاریخچه تغییرات سند ({toPersianDigits(changeLogs.length)})</span>
+              </span>
+              {changeLogExpanded ? (
+                <ChevronUp className="w-3 h-3 text-slate-400 shrink-0" />
+              ) : (
+                <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+              )}
+            </button>
+
+            {changeLogExpanded && (
+              <div className="border-t border-slate-200/80 bg-slate-50/60 px-2.5 py-2 max-h-52 overflow-y-auto">
+                {changeLogs.length === 0 ? (
+                  <div className="text-[9.5px] text-slate-400 text-center py-1">
+                    هنوز تغییری برای این صورت‌جلسه ثبت نشده است.
+                  </div>
+                ) : (
+                  <ul className="space-y-1.5 divide-y divide-slate-200/60">
+                    {changeLogs.map((log) => (
+                      <li key={log.id} className="pt-1.5 first:pt-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[9.5px] leading-tight text-slate-500 tabular-nums">
+                          <span className="font-semibold text-slate-700">
+                            {toPersianDigits(log.actorName || log.actorEmail)}
+                          </span>
+                          {log.createdAtLabel && (
+                            <span className="text-slate-400">
+                              {toPersianDigits(log.createdAtLabel)}
+                            </span>
+                          )}
+                        </div>
+                        <ul className="space-y-0.5 pr-2 text-[9.5px] leading-[1.55] text-slate-600 list-disc">
+                          {(log.changes.length > 0 ? log.changes : [log.summary]).map(
+                            (changeItem, idx) => (
+                              <li key={`${log.id}-${idx}`}>{toPersianDigits(changeItem)}</li>
+                            )
+                          )}
+                        </ul>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -135,6 +135,9 @@ export interface MeetingGroup {
   ownerEmail: string;
   ownerName: string;
   defaultChairpersonEmail: string;
+  defaultTemplateId: string;
+  defaultTemplateName: string;
+  defaultTemplateConfig: TemplateConfig;
   memberEmails: string[];
   members: GroupMember[];
   createdAtLabel: string;
@@ -165,6 +168,27 @@ export interface MinutesApproval {
   participantEmails: string[];
   approvedAtLabel: string;
   approvedAtMs: number;
+}
+
+export type MinutesChangeActionType =
+  | 'created'
+  | 'updated'
+  | 'renamed'
+  | 'members_synced'
+  | 'closed';
+
+export interface MinutesChangeLog {
+  id: string;
+  minutesId: string;
+  actorUid: string;
+  actorEmail: string;
+  actorName: string;
+  actionType: MinutesChangeActionType;
+  summary: string;
+  changes: string[];
+  participantEmails: string[];
+  createdAtLabel: string;
+  createdAtMs: number;
 }
 
 export interface SavedMinutesFile {

@@ -335,7 +335,9 @@ function buildPdfHtml(
   if (config.showMetaFields?.location && data.location) {
     infoPairs.push(['محل برگزاری', data.location]);
   }
-  if (data.chairperson) infoPairs.push(['رئیس جلسه', data.chairperson]);
+  if (data.chairperson && data.chairperson.trim()) {
+    infoPairs.push(['رئیس جلسه', data.chairperson.trim()]);
+  }
   if (data.secretary) infoPairs.push(['دبیر جلسه', data.secretary]);
   if (config.showMetaFields?.number && data.documentNumber) {
     infoPairs.push(['شماره صورت‌جلسه', data.documentNumber]);
@@ -603,9 +605,9 @@ function buildPdfHtml(
                                     : ''
                                 }
                               </div>`
-                            : `<div class="sig-status-pending" style="font-size:${
-                                baseFontPx - 3
-                              }px;">منتظر تایید</div>`
+                            : `<div class="sig-placeholder" style="font-size:${
+                                baseFontPx - 4
+                              }px;">محل امضا</div>`
                           : `<div class="sig-placeholder" style="font-size:${
                               baseFontPx - 4
                             }px;">محل امضا</div>`

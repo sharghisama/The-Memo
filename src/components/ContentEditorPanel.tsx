@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
-  Check,
+  ChevronDown,
   FileUp,
   Loader2,
   Plus,
@@ -9,23 +9,15 @@ import {
   Trash2,
   AlertCircle,
   CheckCircle2,
-  Crown,
   Lock,
-  UserPlus,
-  Users,
-  X,
 } from 'lucide-react';
 import mammoth from 'mammoth';
 import type { EditableSectionKey } from './DocumentPreview';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import type {
   DecisionStatus,
-  MeetingGroup,
   MeetingMinutesData,
-  ParticipantInfo,
 } from '../types/minutes';
-import { SAMPLE_RAW_NOTE } from '../data/presets';
-import { isValidEmailFormat, normalizeEmail } from '../firebase/schemas';
 import {
   handlePersianDigitInput,
   normalizeMeetingMinutesDigits,
@@ -41,6 +33,8 @@ export type SmartConvertTopicId =
   | 'decisions'
   | 'nextMeeting';
 
+export type SmartConvertTarget = 'all' | SmartConvertTopicId;
+
 export const SMART_CONVERT_TOPICS: Array<{
   id: SmartConvertTopicId;
   label: string;
@@ -54,29 +48,14 @@ export const SMART_CONVERT_TOPICS: Array<{
   { id: 'nextMeeting', label: 'جلسه بعدی و توضیحات' },
 ];
 
-export interface MinutesCollabSettings {
-  groupId: string;
-  groupName: string;
-  chairpersonEmail: string;
-  chairpersonName: string;
-  participants: ParticipantInfo[];
-}
-
 interface ContentEditorPanelProps {
   data: MeetingMinutesData;
   organizationName: string;
   onChange: (next: MeetingMinutesData) => void;
-  isAuthenticated: boolean;
-  currentUserEmail: string;
-  currentUserName: string;
-  groups: MeetingGroup[];
-  collabSettings: MinutesCollabSettings;
-  onCollabChange: (next: MinutesCollabSettings) => void;
   isReadOnly?: boolean;
   isClosed?: boolean;
   closedAtLabel?: string;
   closedByName?: string;
-  onNavigateToGroups?: () => void;
   renderLivePreview?: (onEditSection: (section: EditableSectionKey) => void) => React.ReactNode;
   externalJumpRequest?: { section: EditableSectionKey; nonce: number } | null;
 }
@@ -89,17 +68,10 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
   data,
   organizationName,
   onChange,
-  isAuthenticated,
-  currentUserEmail,
-  currentUserName,
-  groups,
-  collabSettings,
-  onCollabChange,
   isReadOnly = false,
   isClosed = false,
   closedAtLabel = '',
   closedByName = '',
-  onNavigateToGroups,
   renderLivePreview,
   externalJumpRequest,
 }) => {
@@ -116,27 +88,26 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
   const highlightTimerRef = useRef<number | null>(null);
   const scrollAnimFrameRef = useRef<number | null>(null);
   const [rawText, setRawText] = useState('');
-  const [selectedSmartTopics, setSelectedSmartTopics] = useState<SmartConvertTopicId[]>(
-    () => SMART_CONVERT_TOPICS.map((t) => t.id)
-  );
+  const [selectedSmartTarget, setSelectedSmartTarget] = useState<SmartConvertTarget>('all');
   const [smartConvertMode, setSmartConvertMode] = useState<'append' | 'replace'>('append');
   const [isParsing, setIsParsing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [parseSuccess, setParseSuccess] = useState<string | null>(null);
-  const [participantEmailInput, setParticipantEmailInput] = useState('');
-  const [participantNameInput, setParticipantNameInput] = useState('');
-  const [participantError, setParticipantError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setShowFullEditor(hasAnyContent);
   }, [hasAnyContent]);
 
-  const toggleSmartTopic = (topicId: SmartConvertTopicId) => {
-    setSelectedSmartTopics((prev) =>
-      prev.includes(topicId) ? prev.filter((id) => id !== topicId) : [...prev, topicId]
-    );
-  };
+  const activeSmartTopics: SmartConvertTopicId[] =
+    selectedSmartTarget === 'all'
+      ? SMART_CONVERT_TOPICS.map((t) => t.id)
+      : [selectedSmartTarget];
+
+  const selectedSmartTargetLabel =
+    selectedSmartTarget === 'all'
+      ? 'کل صورت‌جلسه'
+      : SMART_CONVERT_TOPICS.find((t) => t.id === selectedSmartTarget)?.label || 'بخش انتخابی';
 
   const smoothScrollToElement = (
     el: HTMLElement,
@@ -293,179 +264,6 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
     </button>
   );
 
-  const normalizedMyEmail = normalizeEmail(currentUserEmail);
-  const myDisplayName = toPersianDigits(currentUserName || normalizedMyEmail || 'خودم');
-
-  const effectiveParticipants: ParticipantInfo[] = React.useMemo(() => {
-    const map = new Map<string, ParticipantInfo>();
-    if (normalizedMyEmail) {
-      map.set(normalizedMyEmail, { email: normalizedMyEmail, name: myDisplayName });
-    }
-    for (const p of collabSettings.participants) {
-      const em = normalizeEmail(p.email);
-      if (!em) continue;
-      const prev = map.get(em);
-      if (!prev || (!prev.name && p.name)) {
-        map.set(em, { email: em, name: toPersianDigits(p.name || '') });
-      }
-    }
-    const chairEm = normalizeEmail(collabSettings.chairpersonEmail);
-    if (chairEm && !map.has(chairEm)) {
-      map.set(chairEm, {
-        email: chairEm,
-        name: toPersianDigits(collabSettings.chairpersonName || chairEm),
-      });
-    }
-    return Array.from(map.values());
-  }, [
-    collabSettings.participants,
-    collabSettings.chairpersonEmail,
-    collabSettings.chairpersonName,
-    normalizedMyEmail,
-    myDisplayName,
-  ]);
-
-  const selectedChairEmail =
-    normalizeEmail(collabSettings.chairpersonEmail) || normalizedMyEmail;
-
-  const handleSelectGroup = (groupId: string) => {
-    if (!groupId) {
-      onCollabChange({
-        ...collabSettings,
-        groupId: '',
-        groupName: '',
-      });
-      return;
-    }
-    const found = groups.find((g) => g.id === groupId);
-    if (!found) return;
-
-    const nextChairEmail =
-      found.defaultChairpersonEmail ||
-      normalizeEmail(collabSettings.chairpersonEmail) ||
-      normalizedMyEmail;
-    const chairMember = found.members.find(
-      (m) => normalizeEmail(m.email) === nextChairEmail
-    );
-    const nextChairName = toPersianDigits(
-      chairMember?.name ||
-        (nextChairEmail === normalizedMyEmail ? myDisplayName : data.chairperson) ||
-        nextChairEmail
-    );
-
-    onCollabChange({
-      groupId: found.id,
-      groupName: found.name,
-      chairpersonEmail: nextChairEmail,
-      chairpersonName: nextChairName,
-      participants: found.members.map((m) => ({
-        email: normalizeEmail(m.email),
-        name: toPersianDigits(m.name || ''),
-      })),
-    });
-
-    if (nextChairName) {
-      onChange({
-        ...data,
-        chairperson: nextChairName,
-        secretary: data.secretary || myDisplayName,
-      });
-    }
-  };
-
-  const handleSelectChairperson = (emailVal: string) => {
-    const email = normalizeEmail(emailVal);
-    const matched = effectiveParticipants.find((p) => p.email === email);
-    const nextName = toPersianDigits(
-      matched?.name || (email === normalizedMyEmail ? myDisplayName : email)
-    );
-    onCollabChange({
-      ...collabSettings,
-      chairpersonEmail: email,
-      chairpersonName: nextName,
-      participants: effectiveParticipants,
-    });
-    onChange({
-      ...data,
-      chairperson: nextName,
-    });
-  };
-
-  const handleAddParticipant = () => {
-    setParticipantError(null);
-    const email = normalizeEmail(participantEmailInput);
-    if (!email || !isValidEmailFormat(email)) {
-      setParticipantError('لطفاً یک ایمیل معتبر وارد کنید.');
-      return;
-    }
-    if (effectiveParticipants.some((p) => p.email === email)) {
-      setParticipantError('این عضو در فهرست افراد جلسه وجود دارد.');
-      return;
-    }
-    const nextList = [
-      ...effectiveParticipants,
-      { email, name: toPersianDigits(participantNameInput.trim()) },
-    ];
-    onCollabChange({
-      ...collabSettings,
-      participants: nextList,
-    });
-    setParticipantEmailInput('');
-    setParticipantNameInput('');
-  };
-
-  const handleRemoveParticipant = (emailToRemove: string) => {
-    const target = normalizeEmail(emailToRemove);
-    if (target === normalizedMyEmail || target === selectedChairEmail) return;
-    onCollabChange({
-      ...collabSettings,
-      participants: effectiveParticipants.filter((p) => p.email !== target),
-    });
-  };
-
-  const handleSyncParticipantsToSignatoriesAndAttendees = () => {
-    const existingAttMap = new Map(
-      data.attendees.map((a) => [toPersianDigits(a.name).trim(), a])
-    );
-    const nextAttendees = effectiveParticipants.map((p) => {
-      const displayName = toPersianDigits(p.name || p.email);
-      const existing = existingAttMap.get(displayName);
-      if (existing) return existing;
-      const isChair = p.email === selectedChairEmail;
-      return {
-        id: makeId('att'),
-        name: displayName,
-        role: isChair ? 'رئیس جلسه' : 'عضو جلسه',
-        present: true,
-      };
-    });
-
-    const existingSigMap = new Map(
-      data.signatories.map((s) => [normalizeEmail(s.email || s.name), s])
-    );
-    const nextSignatories = effectiveParticipants.map((p) => {
-      const existing =
-        existingSigMap.get(p.email) ||
-        data.signatories.find(
-          (s) => toPersianDigits(s.name).trim() === toPersianDigits(p.name).trim()
-        );
-      const isChair = p.email === selectedChairEmail;
-      const isSec = p.email === normalizedMyEmail;
-      return {
-        id: existing?.id || makeId('sig'),
-        name: toPersianDigits(existing?.name || p.name || p.email),
-        role: existing?.role || (isChair ? 'رئیس جلسه' : isSec ? 'دبیر جلسه' : 'عضو'),
-        email: p.email,
-      };
-    });
-
-    onChange({
-      ...data,
-      attendees: nextAttendees,
-      signatories: nextSignatories,
-    });
-  };
-
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -501,10 +299,6 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       setParseError('ابتدا متن یا یادداشت‌های جلسه را وارد یا فایل آن را بارگذاری کنید.');
       return;
     }
-    if (selectedSmartTopics.length === 0) {
-      setParseError('لطفاً حداقل یکی از موضوعات اصلی صورت‌جلسه را برای تبدیل هوشمند انتخاب کنید.');
-      return;
-    }
 
     setIsParsing(true);
     setParseError(null);
@@ -517,7 +311,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         body: JSON.stringify({
           rawText,
           organizationName,
-          targetSections: selectedSmartTopics,
+          targetSections: activeSmartTopics,
         }),
       });
 
@@ -529,7 +323,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       const p = payload.data;
       const validStatuses: DecisionStatus[] = ['مصوب', 'در حال پیگیری', 'نیاز به بررسی'];
       const isTopicSelected = (topicId: SmartConvertTopicId) =>
-        selectedSmartTopics.includes(topicId);
+        selectedSmartTarget === 'all' || selectedSmartTarget === topicId;
       const isAppend = smartConvertMode === 'append';
 
       const parsedAttendees = Array.isArray(p.attendees)
@@ -680,15 +474,10 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
 
       onChange(normalizeMeetingMinutesDigits(nextData));
 
-      const selectedLabels = SMART_CONVERT_TOPICS.filter((t) =>
-        selectedSmartTopics.includes(t.id)
-      ).map((t) => t.label);
       setParseSuccess(
-        selectedLabels.length === SMART_CONVERT_TOPICS.length
-          ? 'متن جلسه با موفقیت در تمام بخش‌های اصلی صورت‌جلسه اعمال شد.'
-          : toPersianDigits(
-              `تبدیل هوشمند فقط در بخش‌های انتخاب‌شده (${selectedLabels.join('، ')}) اعمال شد.`
-            )
+        selectedSmartTarget === 'all'
+          ? 'متن جلسه با موفقیت در کل صورت‌جلسه اعمال شد.'
+          : toPersianDigits(`تبدیل هوشمند فقط در بخش «${selectedSmartTargetLabel}» اعمال شد.`)
       );
       setShowFullEditor(true);
     } catch (err: unknown) {
@@ -702,6 +491,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
     key: K,
     value: MeetingMinutesData[K]
   ) => {
+    if (isReadOnly) return;
     onChange({ ...data, [key]: value });
   };
 
@@ -733,7 +523,8 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         </div>
       )}
 
-      {/* 1. Smart Raw-to-Structured Converter */}
+      {/* 1. Smart Raw-to-Structured Converter (Hidden in read-only mode) */}
+      {!isReadOnly && (
       <section
         id="editor-section-converter"
         className="no-print border border-slate-200 bg-slate-50/70 rounded-lg p-4 space-y-3 scroll-mt-4"
@@ -741,17 +532,6 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900">تبدیل هوشمند یادداشت خام</h3>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setRawText(toPersianDigits(SAMPLE_RAW_NOTE));
-                setParseError(null);
-              }}
-              className="text-xs font-medium text-blue-700 hover:text-blue-900 transition-colors whitespace-nowrap"
-            >
-              درج متن نمونه
-            </button>
-            <span className="text-slate-300">|</span>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -770,92 +550,59 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           </div>
         </div>
 
-        {/* Main Topics Selection for Smart Conversion */}
-        <div className="rounded-md border border-slate-200 bg-white p-2.5 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-bold text-slate-700">
-              بخش‌های فعال جهت استخراج و افزودن هوشمند ({toPersianDigits(selectedSmartTopics.length)} از {toPersianDigits(SMART_CONVERT_TOPICS.length)}):
-            </span>
-            <div className="flex items-center gap-2 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setSelectedSmartTopics(SMART_CONVERT_TOPICS.map((t) => t.id))}
-                className="font-semibold text-blue-700 hover:text-blue-900"
+        {/* Target Section Dropdown & Mode Selector for Smart Conversion */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-slate-200 bg-white px-3 py-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1 sm:flex-initial">
+            <label
+              htmlFor="smart-convert-target-select"
+              className="text-[11px] font-bold text-slate-700 whitespace-nowrap shrink-0"
+            >
+              بخش مقصد:
+            </label>
+            <div className="relative min-w-[180px] flex-1 sm:flex-initial">
+              <select
+                id="smart-convert-target-select"
+                value={selectedSmartTarget}
+                onChange={(e) => {
+                  setSelectedSmartTarget(e.target.value as SmartConvertTarget);
+                  setParseError(null);
+                }}
+                className="w-full appearance-none rounded-md border border-slate-300 bg-slate-50/70 pr-2.5 pl-7 py-1.5 text-xs font-semibold text-slate-900 hover:border-blue-400 focus:border-blue-600 focus:bg-white focus:outline-none transition-colors"
               >
-                انتخاب همه
-              </button>
-              <span className="text-slate-300">|</span>
-              <button
-                type="button"
-                onClick={() => setSelectedSmartTopics([])}
-                className="font-medium text-slate-500 hover:text-slate-800"
-              >
-                حذف همه
-              </button>
+                <option value="all">کل صورت‌جلسه</option>
+                {SMART_CONVERT_TOPICS.map((topic) => (
+                  <option key={topic.id} value={topic.id}>
+                    {topic.label}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {SMART_CONVERT_TOPICS.map((topic) => {
-              const isSelected = selectedSmartTopics.includes(topic.id);
-              return (
-                <button
-                  key={topic.id}
-                  type="button"
-                  onClick={() => toggleSmartTopic(topic.id)}
-                  title={
-                    isSelected
-                      ? `حذف «${topic.label}» از تبدیل هوشمند`
-                      : `افزودن «${topic.label}» به تبدیل هوشمند`
-                  }
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition-all ${
-                    isSelected
-                      ? 'border-blue-600 bg-blue-50 text-blue-900 font-bold shadow-2xs'
-                      : 'border-slate-200 bg-slate-50 text-slate-500 hover:border-slate-300 hover:text-slate-800 font-medium'
-                  }`}
-                >
-                  {isSelected ? (
-                    <Check className="w-3 h-3 text-blue-700 shrink-0" />
-                  ) : (
-                    <Plus className="w-3 h-3 text-slate-400 shrink-0" />
-                  )}
-                  <span>{topic.label}</span>
-                  {isSelected && (
-                    <X className="w-3 h-3 text-blue-500 hover:text-red-600 shrink-0 mr-0.5" />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 text-[11px]">
-            <span className="text-slate-500">
-              فقط بخش‌های انتخاب‌شده بالا از روی متن زیر استخراج و تکمیل می‌شوند.
-            </span>
-            <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5">
-              <button
-                type="button"
-                onClick={() => setSmartConvertMode('append')}
-                className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
-                  smartConvertMode === 'append'
-                    ? 'bg-white text-blue-800 font-bold shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                افزودن به موارد فعلی
-              </button>
-              <button
-                type="button"
-                onClick={() => setSmartConvertMode('replace')}
-                className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
-                  smartConvertMode === 'replace'
-                    ? 'bg-white text-blue-800 font-bold shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                جایگزینی در بخش انتخابی
-              </button>
-            </div>
+          <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px] shrink-0">
+            <button
+              type="button"
+              onClick={() => setSmartConvertMode('append')}
+              className={`rounded px-2 py-1 text-[11px] transition-colors ${
+                smartConvertMode === 'append'
+                  ? 'bg-white text-blue-800 font-bold shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              افزودن به موارد فعلی
+            </button>
+            <button
+              type="button"
+              onClick={() => setSmartConvertMode('replace')}
+              className={`rounded px-2 py-1 text-[11px] transition-colors ${
+                smartConvertMode === 'replace'
+                  ? 'bg-white text-blue-800 font-bold shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              جایگزینی در بخش انتخابی
+            </button>
           </div>
         </div>
 
@@ -863,7 +610,11 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           value={rawText}
           onChange={(e) => handlePersianDigitInput(e, setRawText)}
           rows={5}
-          placeholder="متن جلسه، یادداشت‌های خام، یا موارد مربوط به بخش‌های انتخاب‌شده (مثلاً دستور جلسه، مصوبات یا اقدامات) را اینجا وارد کنید..."
+          placeholder={
+            selectedSmartTarget === 'all'
+              ? 'متن جلسه یا یادداشت‌های خام را اینجا وارد کنید تا به صورت هوشمند در کل صورت‌جلسه ساختاردهی شود...'
+              : `متن یا یادداشت مربوط به «${selectedSmartTargetLabel}» را اینجا وارد کنید تا فقط به همین بخش اضافه شود...`
+          }
           className="w-full rounded-md border border-slate-300 bg-white px-3 py-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
         />
 
@@ -884,7 +635,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <button
             type="button"
-            disabled={isParsing || selectedSmartTopics.length === 0}
+            disabled={isParsing}
             onClick={handleSmartConvert}
             className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap"
           >
@@ -896,14 +647,17 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
             ) : (
               <>
                 <Sparkles className="w-4 h-4" />
-                تبدیل هوشمند در بخش‌های انتخاب‌شده ({toPersianDigits(selectedSmartTopics.length)})
+                {selectedSmartTarget === 'all'
+                  ? 'تبدیل هوشمند برای کل صورت‌جلسه'
+                  : `تبدیل هوشمند برای «${selectedSmartTargetLabel}»`}
               </>
             )}
           </button>
         </div>
       </section>
+      )}
 
-      {!showFullEditor ? (
+      {!isReadOnly && !showFullEditor ? (
         <div className="no-print rounded-lg border border-dashed border-blue-300 bg-blue-50/60 p-4 text-center space-y-2.5">
           <div className="text-xs font-semibold text-blue-900 leading-relaxed">
             پس از انجام تبدیل هوشمند یادداشت خام فوق، پیش‌نمایش زنده و سایر بخش‌های ویرایش صورت‌جلسه برای شما نمایش داده می‌شوند.
@@ -926,197 +680,23 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           )}
 
           {/* 3. Editing Elements (Directly below Smart Converter on desktop, after Live Preview on < lg) */}
-          <div className={`no-print space-y-5 pt-1 ${isReadOnly ? 'opacity-75' : ''}`}>
+          <div className={`no-print space-y-5 pt-1 ${isReadOnly ? 'opacity-80' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
               <div>
                 <h2 className="text-sm font-extrabold text-slate-900">
-                  بخش‌های ویرایش و تکمیل صورت‌جلسه
+                  {isReadOnly
+                    ? 'مشاهده محتوای صورت‌جلسه (فقط خواندنی)'
+                    : 'بخش‌های ویرایش و تکمیل صورت‌جلسه'}
                 </h2>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  با کلیک روی آیکون ویرایش کنار هر بخش در پیش‌نمایش زنده، مستقیماً به همان بخش هدایت می‌شوید.
+                  {isReadOnly
+                    ? 'امکان ویرایش فقط برای دبیر و رئیس جلسه فعال است. می‌توانید روی بخش‌ها در پیش‌نمایش نظر بگذارید و صورت‌جلسه را تایید کنید.'
+                    : 'با کلیک روی آیکون ویرایش کنار هر بخش در پیش‌نمایش زنده، مستقیماً به همان بخش هدایت می‌شوید.'}
                 </p>
               </div>
-              {renderBackToPreviewBtn()}
             </div>
 
-              {/* Group, Participants & Chairperson Assignment */}
-              <section
-                id="editor-section-group"
-                className="border border-slate-200 bg-white rounded-lg p-4 space-y-3 scroll-mt-4"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Users className="w-4 h-4 text-blue-700" />
-                    <h3 className="text-sm font-bold text-slate-900">
-                      گروه، اعضا و رئیس جلسه
-                    </h3>
-                  </div>
-                <div className="flex items-center gap-2">
-                  {onNavigateToGroups && !isReadOnly && (
-                    <button
-                      type="button"
-                      onClick={onNavigateToGroups}
-                      className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 whitespace-nowrap"
-                    >
-                      مدیریت گروه‌ها
-                    </button>
-                  )}
-                  {renderBackToPreviewBtn()}
-                </div>
-              </div>
-
-              {!isAuthenticated ? (
-                <p className="text-[11px] text-slate-600 leading-relaxed">
-                  برای انتخاب گروه، دعوت اعضا با ایمیل و تعیین رئیس جلسه جهت بستن صورت‌جلسه، از دکمه «ورود با گوگل» در بالای صفحه وارد شوید.
-                </p>
-              ) : (
-                <fieldset disabled={isReadOnly} className={`space-y-3 ${isReadOnly ? 'opacity-75' : ''}`}>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        انتخاب گروه جلسه
-                      </label>
-                      <select
-                        value={collabSettings.groupId}
-                        onChange={(e) => handleSelectGroup(e.target.value)}
-                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-blue-600 focus:outline-none disabled:bg-slate-100"
-                      >
-                        <option value="">انتخاب دستی اعضا (بدون گروه)</option>
-                        {groups.map((grp) => (
-                          <option key={grp.id} value={grp.id}>
-                            {toPersianDigits(grp.name)} ({toPersianDigits(grp.members.length)} عضو)
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="flex items-center gap-1 text-xs font-medium text-slate-700 mb-1">
-                        <Crown className="w-3.5 h-3.5 text-amber-600" />
-                        <span>رئیس جلسه (مجاز به بستن نهایی)</span>
-                      </label>
-                      <select
-                        value={selectedChairEmail}
-                        onChange={(e) => handleSelectChairperson(e.target.value)}
-                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-blue-600 focus:outline-none disabled:bg-slate-100"
-                      >
-                        {effectiveParticipants.map((p) => (
-                          <option key={p.email} value={p.email}>
-                            {p.email === normalizedMyEmail
-                              ? `خودم (${p.name || p.email})`
-                              : p.name
-                                ? `${p.name} (${p.email})`
-                                : p.email}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  {!isReadOnly && (
-                    <div className="space-y-2">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input
-                          type="text"
-                          value={participantNameInput}
-                          onChange={(e) => handlePersianDigitInput(e, setParticipantNameInput)}
-                          placeholder="نام عضو اضافه (اختیاری)"
-                          className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
-                        />
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="email"
-                            dir="ltr"
-                            value={participantEmailInput}
-                            onChange={(e) => setParticipantEmailInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                handleAddParticipant();
-                              }
-                            }}
-                            placeholder="member@gmail.com"
-                            className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-left focus:border-blue-600 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={handleAddParticipant}
-                            className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
-                          >
-                            <UserPlus className="w-3.5 h-3.5" />
-                            افزودن
-                          </button>
-                        </div>
-                      </div>
-                      {participantError && (
-                        <div className="text-[11px] text-red-700">{participantError}</div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="rounded-md border border-slate-200 bg-white px-3 py-2 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] text-slate-600">
-                      <span className="font-semibold text-slate-800">
-                        افراد دارای دسترسی ({toPersianDigits(effectiveParticipants.length)} نفر)
-                      </span>
-                      {!isReadOnly && effectiveParticipants.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={handleSyncParticipantsToSignatoriesAndAttendees}
-                          className="text-[11px] font-semibold text-blue-700 hover:text-blue-900"
-                        >
-                          درج در حاضرین و امضاکنندگان
-                        </button>
-                      )}
-                    </div>
-                    <div className="divide-y divide-slate-100">
-                      {effectiveParticipants.map((p) => {
-                        const isMe = p.email === normalizedMyEmail;
-                        const isChair = p.email === selectedChairEmail;
-                        const canRemove = !isReadOnly && !isMe && !isChair;
-                        return (
-                          <div
-                            key={p.email}
-                            className="py-1 flex items-center justify-between gap-2 text-[11px]"
-                          >
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span className="font-medium text-slate-800 truncate">
-                                {p.name || p.email}
-                              </span>
-                              {isChair && (
-                                <span className="text-amber-700 font-semibold shrink-0">
-                                  (رئیس جلسه)
-                                </span>
-                              )}
-                              {isMe && (
-                                <span className="text-blue-700 font-medium shrink-0">
-                                  (دبیر / شما)
-                                </span>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span dir="ltr" className="text-slate-400">
-                                {p.email}
-                              </span>
-                              {canRemove && (
-                                <button
-                                  type="button"
-                                  aria-label="حذف دسترسی"
-                                  onClick={() => handleRemoveParticipant(p.email)}
-                                  className="text-slate-400 hover:text-red-600"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </fieldset>
-              )}
-            </section>
+            <fieldset disabled={isReadOnly} className="space-y-5">
 
       {/* Core Metadata */}
       <section id="editor-section-metadata" className={getSectionCardClass(['metadata'])}>
@@ -1218,218 +798,26 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         </div>
       </section>
 
-      {/* Attendees & Signatories */}
-      <section
-        id="editor-section-attendees"
-        className={getSectionCardClass(['attendees', 'signatories'])}
-      >
-        <div id="editor-section-signatories" className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-slate-900">حاضرین، غایبین، با تأخیر و امضاکنندگان نهایی</h3>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                updateField('attendees', [
-                  ...data.attendees,
-                  { id: makeId('att'), name: '', role: 'عضو جلسه', status: 'present', present: true, isSignatory: false },
-                ])
-              }
-              className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-900"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              افزودن فرد
-            </button>
-            {renderBackToPreviewBtn()}
-          </div>
-        </div>
-
-        <div className="space-y-2">
-          {data.attendees.map((att, idx) => {
-            const currentStatus = att.status || (att.present !== false ? 'present' : 'absent');
-            return (
-              <div key={att.id} className="rounded-md border border-slate-200 bg-slate-50/60 p-2.5 space-y-2">
-                {effectiveParticipants.length > 0 && (
-                  <div className="flex items-center justify-between gap-2 pb-1 border-b border-slate-200/60 text-[11px]">
-                    <span className="text-slate-500 font-medium">همگام‌سازی سریع:</span>
-                    <select
-                      className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 focus:border-blue-600 focus:outline-none"
-                      onChange={(e) => {
-                        const selectedEmail = e.target.value;
-                        if (!selectedEmail) return;
-                        const p = effectiveParticipants.find((item) => item.email === selectedEmail);
-                        if (!p) return;
-                        const isChair = p.email === selectedChairEmail;
-                        const next = [...data.attendees];
-                        next[idx] = {
-                          ...att,
-                          name: toPersianDigits(p.name || p.email),
-                          email: p.email,
-                          role: isChair ? 'رئیس جلسه' : att.role || 'عضو جلسه',
-                          isSignatory: isChair || att.isSignatory,
-                        };
-                        updateField('attendees', next);
-                        e.target.value = '';
-                      }}
-                      defaultValue=""
-                    >
-                      <option value="" disabled>انتخاب نام و ایمیل از اعضای گروه...</option>
-                      {effectiveParticipants.map((p) => (
-                        <option key={p.email} value={p.email}>
-                          {p.name ? `${p.name} (${p.email})` : p.email}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    placeholder="نام و نام خانوادگی"
-                    value={att.name}
-                    onChange={(e) =>
-                      handlePersianDigitInput(e, (val) => {
-                        const trimmed = val.trim();
-                        const matched = effectiveParticipants.find(
-                          (p) =>
-                            (p.name && toPersianDigits(p.name).trim() === trimmed) ||
-                            (p.email && p.email.toLowerCase() === trimmed.toLowerCase())
-                        );
-                        const isChair = matched?.email === selectedChairEmail;
-                        const next = [...data.attendees];
-                        next[idx] = {
-                          ...att,
-                          name: val,
-                          ...(matched
-                            ? {
-                                email: matched.email,
-                                ...(isChair && (!att.role || att.role === 'عضو جلسه')
-                                  ? { role: 'رئیس جلسه', isSignatory: true }
-                                  : {}),
-                              }
-                            : {}),
-                        };
-                        updateField('attendees', next);
-                      })
-                    }
-                    className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
-                  />
-                  <input
-                    type="text"
-                    placeholder="سمت (مثلاً رئیس جلسه، دبیر...)"
-                    value={att.role || ''}
-                    onChange={(e) =>
-                      handlePersianDigitInput(e, (val) => {
-                        const next = [...data.attendees];
-                        next[idx] = { ...att, role: val };
-                        updateField('attendees', next);
-                      })
-                    }
-                    className="w-36 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    aria-label="حذف"
-                    onClick={() =>
-                      updateField(
-                        'attendees',
-                        data.attendees.filter((a) => a.id !== att.id)
-                      )
-                    }
-                    className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/60">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] font-medium text-slate-600">وضعیت حضور:</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = [...data.attendees];
-                        next[idx] = { ...att, status: 'present', present: true };
-                        updateField('attendees', next);
-                      }}
-                      className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                        currentStatus === 'present'
-                          ? 'border-emerald-500 bg-emerald-100 text-emerald-900 font-bold'
-                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      حاضر
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = [...data.attendees];
-                        next[idx] = { ...att, status: 'late', present: true };
-                        updateField('attendees', next);
-                      }}
-                      className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                        currentStatus === 'late'
-                          ? 'border-amber-500 bg-amber-100 text-amber-900 font-bold'
-                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      با تأخیر
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = [...data.attendees];
-                        next[idx] = { ...att, status: 'absent', present: false };
-                        updateField('attendees', next);
-                      }}
-                      className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                        currentStatus === 'absent'
-                          ? 'border-red-500 bg-red-100 text-red-900 font-bold'
-                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      غایب
-                    </button>
-                  </div>
-
-                  <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-800 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(att.isSignatory)}
-                      onChange={(e) => {
-                        const next = [...data.attendees];
-                        next[idx] = { ...att, isSignatory: e.target.checked };
-                        updateField('attendees', next);
-                      }}
-                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                    />
-                    <span>امضاکننده سند</span>
-                  </label>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </section>
-
       {/* Agenda */}
       <section id="editor-section-agenda" className={getSectionCardClass(['agenda'])}>
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900">دستور جلسه</h3>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                updateField('agendaItems', [
-                  ...data.agendaItems,
-                  { id: makeId('ag'), text: '' },
-                ])
-              }
-              className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-900"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              افزودن بند
-            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() =>
+                  updateField('agendaItems', [
+                    ...data.agendaItems,
+                    { id: makeId('ag'), text: '' },
+                  ])
+                }
+                className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-900"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                افزودن بند
+              </button>
+            )}
             {renderBackToPreviewBtn()}
           </div>
         </div>
@@ -1453,19 +841,21 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
                 }
                 className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
               />
-              <button
-                type="button"
-                aria-label="حذف"
-                onClick={() =>
-                  updateField(
-                    'agendaItems',
-                    data.agendaItems.filter((a) => a.id !== item.id)
-                  )
-                }
-                className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  aria-label="حذف"
+                  onClick={() =>
+                    updateField(
+                      'agendaItems',
+                      data.agendaItems.filter((a) => a.id !== item.id)
+                    )
+                  }
+                  className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
             </div>
           ))}
         </div>
@@ -1490,19 +880,21 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900">مصوبات</h3>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                updateField('resolutions', [
-                  ...data.resolutions,
-                  { id: makeId('res'), text: '' },
-                ])
-              }
-              className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-900"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              افزودن مصوبه
-            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() =>
+                  updateField('resolutions', [
+                    ...data.resolutions,
+                    { id: makeId('res'), text: '' },
+                  ])
+                }
+                className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-900"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                افزودن مصوبه
+              </button>
+            )}
             {renderBackToPreviewBtn()}
           </div>
         </div>
@@ -1526,19 +918,21 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
                 }
                 className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
               />
-              <button
-                type="button"
-                aria-label="حذف مصوبه"
-                onClick={() =>
-                  updateField(
-                    'resolutions',
-                    data.resolutions.filter((r) => r.id !== item.id)
-                  )
-                }
-                className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  aria-label="حذف مصوبه"
+                  onClick={() =>
+                    updateField(
+                      'resolutions',
+                      data.resolutions.filter((r) => r.id !== item.id)
+                    )
+                  }
+                  className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
             </div>
           ))}
         </div>
@@ -1549,25 +943,27 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900">پیگیری اقدامات</h3>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                updateField('decisions', [
-                  ...data.decisions,
-                  {
-                    id: makeId('dec'),
-                    title: '',
-                    owner: '',
-                    deadline: '',
-                    status: 'مصوب',
-                  },
-                ])
-              }
-              className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-900"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              افزودن اقدام
-            </button>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={() =>
+                  updateField('decisions', [
+                    ...data.decisions,
+                    {
+                      id: makeId('dec'),
+                      title: '',
+                      owner: '',
+                      deadline: '',
+                      status: 'مصوب',
+                    },
+                  ])
+                }
+                className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-900"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                افزودن اقدام
+              </button>
+            )}
             {renderBackToPreviewBtn()}
           </div>
         </div>
@@ -1595,19 +991,21 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
                   }
                   className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
                 />
-                <button
-                  type="button"
-                  aria-label="حذف اقدام"
-                  onClick={() =>
-                    updateField(
-                      'decisions',
-                      data.decisions.filter((d) => d.id !== dec.id)
-                    )
-                  }
-                  className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                {!isReadOnly && (
+                  <button
+                    type="button"
+                    aria-label="حذف اقدام"
+                    onClick={() =>
+                      updateField(
+                        'decisions',
+                        data.decisions.filter((d) => d.id !== dec.id)
+                      )
+                    }
+                    className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
               </div>
               <div className="grid grid-cols-3 gap-2 pr-5">
                 <input
@@ -1679,6 +1077,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 focus:border-blue-600 focus:outline-none"
         />
       </section>
+            </fieldset>
           </div>
         </>
       )}

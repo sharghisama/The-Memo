@@ -226,6 +226,9 @@ service cloud.firestore {
           'ownerEmail',
           'ownerName',
           'defaultChairpersonEmail',
+          'defaultTemplateId',
+          'defaultTemplateName',
+          'defaultTemplateConfig',
           'memberEmails',
           'members',
           'createdAtLabel',
@@ -239,6 +242,9 @@ service cloud.firestore {
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
         && data.ownerName is string && data.ownerName.size() <= 120
         && data.defaultChairpersonEmail is string && data.defaultChairpersonEmail.size() <= 254
+        && (!('defaultTemplateId' in data) || (data.defaultTemplateId is string && data.defaultTemplateId.size() <= 128))
+        && (!('defaultTemplateName' in data) || (data.defaultTemplateName is string && data.defaultTemplateName.size() <= 150))
+        && (!('defaultTemplateConfig' in data) || isValidTemplateConfig(data.defaultTemplateConfig))
         && data.memberEmails is list
         && data.memberEmails.size() >= 1
         && data.memberEmails.size() <= 50
@@ -275,7 +281,7 @@ service cloud.firestore {
         && data.updatedAt == request.time
         && prev.ownerEmail in data.memberEmails
         && (
-          // Action 1: Group creator (owner) manages full group details & members
+          // Action 1: Group creator (owner) manages full group details, default template & members
           (
             prev.ownerId == uid
             && email in data.memberEmails
@@ -283,6 +289,9 @@ service cloud.firestore {
               'name',
               'description',
               'defaultChairpersonEmail',
+              'defaultTemplateId',
+              'defaultTemplateName',
+              'defaultTemplateConfig',
               'memberEmails',
               'members',
               'updatedAt'
@@ -360,7 +369,9 @@ service cloud.firestore {
         && data.creatorUid is string && data.creatorUid.size() <= 128
         && data.creatorEmail is string && data.creatorEmail.size() <= 254
         && data.creatorName is string && data.creatorName.size() <= 120
-        && data.chairpersonEmail is string && data.chairpersonEmail.size() >= 3 && data.chairpersonEmail.size() <= 254
+        && data.chairpersonEmail is string
+        && data.chairpersonEmail.size() <= 254
+        && (data.chairpersonEmail == '' || data.chairpersonEmail.size() >= 3)
         && data.chairpersonName is string && data.chairpersonName.size() <= 120
         && data.participantEmails is list
         && data.participantEmails.size() >= 1
@@ -407,7 +418,7 @@ service cloud.firestore {
         && data.creatorUid == uid
         && data.creatorEmail == email
         && email in data.participantEmails
-        && data.chairpersonEmail in data.participantEmails
+        && (data.chairpersonEmail == '' || data.chairpersonEmail in data.participantEmails)
         && data.status == 'open'
         && data.createdAt == request.time
         && data.updatedAt == request.time;
@@ -426,12 +437,12 @@ service cloud.firestore {
         && isValidSharedMinutes(data, minutesId)
         && data.updatedAt == request.time
         && (
-          // Action 1: Edit open minutes by creator (secretary) or chairperson
+          // Action 1: Edit open minutes by creator (secretary) or assigned chairperson
           (
-            (uid == prev.creatorUid || email == prev.chairpersonEmail)
+            (uid == prev.creatorUid || (prev.chairpersonEmail != '' && email == prev.chairpersonEmail))
             && data.status == 'open'
             && data.creatorEmail in data.participantEmails
-            && data.chairpersonEmail in data.participantEmails
+            && (data.chairpersonEmail == '' || data.chairpersonEmail in data.participantEmails)
             && data.diff(prev).affectedKeys().hasOnly([
               'fileName',
               'title',
@@ -450,9 +461,10 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action 2: Finalize and close minutes (ONLY chairperson)
+          // Action 2: Finalize and close minutes (ONLY assigned chairperson)
           (
-            email == prev.chairpersonEmail
+            prev.chairpersonEmail != ''
+            && email == prev.chairpersonEmail
             && data.status == 'closed'
             && data.closedAt == request.time
             && data.closedByUid == uid
@@ -473,7 +485,7 @@ service cloud.firestore {
             prev.groupId != ''
             && data.status == 'open'
             && data.creatorEmail in data.participantEmails
-            && data.chairpersonEmail in data.participantEmails
+            && (data.chairpersonEmail == '' || data.chairpersonEmail in data.participantEmails)
             && exists(/databases/$(database)/documents/groups/$(prev.groupId))
             && isGroupOwnerOrChair(get(/databases/$(database)/documents/groups/$(prev.groupId)).data, uid, email)
             && data.diff(prev).affectedKeys().hasOnly([
@@ -574,6 +586,77 @@ service cloud.firestore {
         && parentData.status in ['open', 'closed']
         && email in parentData.participantEmails
         && data.participantEmails == parentData.participantEmails;
+    }
+
+    function isValidMinutesChangeLog(data, minutesId, logId) {
+      return data.keys().hasAll([
+          'id',
+          'minutesId',
+          'actorUid',
+          'actorEmail',
+          'actorName',
+          'actionType',
+          'summary',
+          'changes',
+          'participantEmails',
+          'createdAtLabel',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'minutesId',
+          'actorUid',
+          'actorEmail',
+          'actorName',
+          'actionType',
+          'summary',
+          'changes',
+          'participantEmails',
+          'createdAtLabel',
+          'createdAt'
+        ])
+        && data.id == logId
+        && data.minutesId == minutesId
+        && data.actorUid is string && isValidId(data.actorUid)
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254
+        && data.actorName is string && data.actorName.size() <= 120
+        && data.actionType in ['created', 'updated', 'renamed', 'members_synced', 'closed']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500
+        && data.changes is list
+        && data.changes.size() >= 1
+        && data.changes.size() <= 25
+        && data.changes[0] is string
+        && data.changes[0].size() >= 1
+        && data.changes[0].size() <= 240
+        && data.participantEmails is list
+        && data.participantEmails.size() >= 1
+        && data.participantEmails.size() <= 60
+        && data.participantEmails[0] is string
+        && data.createdAtLabel is string && data.createdAtLabel.size() <= 60
+        && (data.createdAt is timestamp || data.createdAt == request.time);
+    }
+
+    function canCreateMinutesChangeLog(data, minutesId, logId, uid, email, parentData) {
+      return isValidMinutesChangeLog(data, minutesId, logId)
+        && data.actorUid == uid
+        && data.actorEmail == email
+        && data.createdAt == request.time
+        && email in parentData.participantEmails
+        && data.participantEmails == parentData.participantEmails
+        && (
+          uid == parentData.creatorUid
+          || email == parentData.chairpersonEmail
+          || (
+            data.actionType == 'members_synced'
+            && parentData.groupId != ''
+            && exists(/databases/$(database)/documents/groups/$(parentData.groupId))
+            && isGroupOwnerOrChair(
+              get(/databases/$(database)/documents/groups/$(parentData.groupId)).data,
+              uid,
+              email
+            )
+          )
+        );
     }
 
     // Private User Profile (PII Isolated)
@@ -718,6 +801,30 @@ service cloud.firestore {
             || get(/databases/$(database)/documents/minutes/$(minutesId)).data.chairpersonEmail == userEmail()
           )
           && get(/databases/$(database)/documents/minutes/$(minutesId)).data.status == 'open';
+      }
+
+      // Immutable change audit log visible to all participants
+      match /changeLogs/{logId} {
+        allow get: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(logId)
+          && userEmail() in resource.data.participantEmails;
+        allow list: if isVerifiedUserWithEmail()
+          && userEmail() in resource.data.participantEmails;
+        allow create: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(logId)
+          && exists(/databases/$(database)/documents/minutes/$(minutesId))
+          && canCreateMinutesChangeLog(
+            incoming(),
+            minutesId,
+            logId,
+            request.auth.uid,
+            userEmail(),
+            get(/databases/$(database)/documents/minutes/$(minutesId)).data
+          );
+        allow update: if false;
+        allow delete: if false;
       }
     }
   }

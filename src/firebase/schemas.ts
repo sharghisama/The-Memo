@@ -1,10 +1,12 @@
 import { DEFAULT_SECTIONS, DEFAULT_TEMPLATE_CONFIG } from '../data/presets';
 import type {
+  Attendee,
   CommentSectionKey,
   DecisionStatus,
   GroupMember,
   MeetingMinutesData,
   ParticipantInfo,
+  Signatory,
   TemplateConfig,
 } from '../types/minutes';
 import {
@@ -297,12 +299,18 @@ export function sanitizeGroupMembersList(
   };
 }
 
+export const DEFAULT_GROUP_TEMPLATE_ID = 'default';
+export const DEFAULT_GROUP_TEMPLATE_NAME = 'قالب پیش‌فرض (رسمی اداری)';
+
 export function sanitizeGroupPayload(input: {
   name: string;
   description?: string;
   ownerEmail: string;
   ownerName: string;
   defaultChairpersonEmail?: string;
+  defaultTemplateId?: string;
+  defaultTemplateName?: string;
+  defaultTemplateConfig?: TemplateConfig;
   members: GroupMember[];
 }) {
   const name = clampStr((input.name || 'گروه جدید').trim(), BLUEPRINT_LIMITS.GROUP_NAME_MAX) || 'گروه جدید';
@@ -319,12 +327,29 @@ export function sanitizeGroupPayload(input: {
   const defaultChairpersonEmail =
     rawDefaultChair && memberEmails.includes(rawDefaultChair) ? rawDefaultChair : '';
 
+  const rawTemplateId = clampPlainStr(
+    (input.defaultTemplateId || DEFAULT_GROUP_TEMPLATE_ID).trim(),
+    BLUEPRINT_LIMITS.ID_MAX
+  );
+  const defaultTemplateId = rawTemplateId || DEFAULT_GROUP_TEMPLATE_ID;
+  const defaultTemplateName =
+    clampStr(
+      (input.defaultTemplateName || DEFAULT_GROUP_TEMPLATE_NAME).trim(),
+      BLUEPRINT_LIMITS.TEMPLATE_NAME_MAX
+    ) || DEFAULT_GROUP_TEMPLATE_NAME;
+  const defaultTemplateConfig = sanitizeTemplateConfigForFirestore(
+    input.defaultTemplateConfig || DEFAULT_TEMPLATE_CONFIG
+  );
+
   return {
     name,
     description,
     ownerEmail,
     ownerName,
     defaultChairpersonEmail,
+    defaultTemplateId,
+    defaultTemplateName,
+    defaultTemplateConfig,
     memberEmails,
     members,
   };
@@ -367,8 +392,9 @@ export function validateSharedMinutesPayload(payload: {
     return 'ایمیل ایجادکننده معتبر نیست.';
   }
   if (
-    payload.chairpersonEmail.length < 3 ||
-    payload.chairpersonEmail.length > BLUEPRINT_LIMITS.EMAIL_MAX
+    payload.chairpersonEmail &&
+    (payload.chairpersonEmail.length < 3 ||
+      payload.chairpersonEmail.length > BLUEPRINT_LIMITS.EMAIL_MAX)
   ) {
     return 'ایمیل رئیس جلسه معتبر نیست.';
   }
@@ -382,7 +408,7 @@ export function validateSharedMinutesPayload(payload: {
   if (!payload.participantEmails.includes(payload.creatorEmail)) {
     return 'ایمیل ایجادکننده باید در فهرست اعضای جلسه قرار داشته باشد.';
   }
-  if (!payload.participantEmails.includes(payload.chairpersonEmail)) {
+  if (payload.chairpersonEmail && !payload.participantEmails.includes(payload.chairpersonEmail)) {
     return 'ایمیل رئیس جلسه باید در فهرست اعضای جلسه قرار داشته باشد.';
   }
   if (
@@ -408,43 +434,129 @@ export function validateSharedMinutesPayload(payload: {
   return null;
 }
 
+export interface QuorumAttendeeEntry {
+  key: string;
+  name: string;
+  email: string;
+  status: 'present' | 'late';
+  approved: boolean;
+  approvedAtLabel: string;
+}
+
 export interface ApprovalQuorumStatus {
-  totalParticipants: number;
+  totalPresent: number;
   approvedCount: number;
   requiredApprovals: number;
   remainingApprovals: number;
   canClose: boolean;
+  presentEntries: QuorumAttendeeEntry[];
+}
+
+function normalizePersonKey(val: string | undefined): string {
+  if (!val) return '';
+  return toPersianDigits(val)
+    .replace(/[\u200C\u200F\u200E]/g, ' ')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }
 
 /**
- * Computes whether at least 2/3 of the current participants have approved the minutes.
- * Uses exact integer arithmetic (approvedCount * 3 >= totalParticipants * 2).
+ * Computes whether at least 2/3 of the present attendees (حاضرین و با تأخیر)
+ * defined in the minutes have approved it.
+ * Uses exact integer arithmetic (approvedCount * 3 >= totalPresent * 2).
  */
 export function computeApprovalQuorum(
-  participantEmails: string[],
-  approvalEmails: string[]
+  attendees: Attendee[] | undefined,
+  approvals: Array<{ email: string; name?: string; approvedAtLabel?: string }>,
+  participants?: ParticipantInfo[],
+  signatories?: Signatory[]
 ): ApprovalQuorumStatus {
-  const uniqueParticipants = new Set(
-    participantEmails.map((em) => normalizeEmail(em)).filter(Boolean)
-  );
-  const approvedParticipants = new Set(
-    approvalEmails
-      .map((em) => normalizeEmail(em))
-      .filter((em) => Boolean(em) && uniqueParticipants.has(em))
-  );
-  const totalParticipants = uniqueParticipants.size;
-  const approvedCount = approvedParticipants.size;
-  const requiredApprovals = totalParticipants > 0 ? Math.ceil((totalParticipants * 2) / 3) : 0;
+  const participantByName = new Map<string, string>();
+  for (const p of participants || []) {
+    const em = normalizeEmail(p.email);
+    if (!em) continue;
+    const nKey = normalizePersonKey(p.name);
+    if (nKey && !participantByName.has(nKey)) {
+      participantByName.set(nKey, em);
+    }
+    participantByName.set(em, em);
+  }
+
+  const signatoryByName = new Map<string, string>();
+  for (const s of signatories || []) {
+    const em = normalizeEmail(s.email || '');
+    const nKey = normalizePersonKey(s.name);
+    if (em && nKey && !signatoryByName.has(nKey)) {
+      signatoryByName.set(nKey, em);
+    }
+  }
+
+  const normalizedApprovals = (approvals || []).map((a) => ({
+    email: normalizeEmail(a.email),
+    nameKey: normalizePersonKey(a.name),
+    approvedAtLabel: a.approvedAtLabel || '',
+  }));
+
+  const seenKeys = new Set<string>();
+  const presentEntries: QuorumAttendeeEntry[] = [];
+
+  for (const att of attendees || []) {
+    const hasIdentity = Boolean(
+      (att.name && att.name.trim()) || (att.email && att.email.trim())
+    );
+    if (!hasIdentity) continue;
+
+    const isAbsent = att.status === 'absent' || (!att.status && att.present === false);
+    if (isAbsent) continue;
+
+    const attNameNorm = normalizePersonKey(att.name);
+    let resolvedEmail = normalizeEmail(att.email || '');
+    if (!resolvedEmail && att.name && isValidEmailFormat(att.name)) {
+      resolvedEmail = normalizeEmail(att.name);
+    }
+    if (!resolvedEmail && attNameNorm) {
+      resolvedEmail =
+        participantByName.get(attNameNorm) || signatoryByName.get(attNameNorm) || '';
+    }
+
+    const dedupeKey = resolvedEmail || `name:${attNameNorm}`;
+    if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    const matchedApproval = normalizedApprovals.find((app) => {
+      if (resolvedEmail && app.email === resolvedEmail) return true;
+      if (attNameNorm && app.nameKey && app.nameKey === attNameNorm) return true;
+      return false;
+    });
+
+    presentEntries.push({
+      key: dedupeKey,
+      name: toPersianDigits((att.name || '').trim() || resolvedEmail),
+      email: resolvedEmail,
+      status: att.status === 'late' ? 'late' : 'present',
+      approved: Boolean(matchedApproval),
+      approvedAtLabel: matchedApproval?.approvedAtLabel || '',
+    });
+  }
+
+  const totalPresent = presentEntries.length;
+  const approvedCount = presentEntries.filter((e) => e.approved).length;
+  const requiredApprovals = totalPresent > 0 ? Math.ceil((totalPresent * 2) / 3) : 0;
   const remainingApprovals = Math.max(0, requiredApprovals - approvedCount);
-  const canClose = totalParticipants > 0 && approvedCount * 3 >= totalParticipants * 2;
+  const canClose = totalPresent > 0 && approvedCount * 3 >= totalPresent * 2;
 
   return {
-    totalParticipants,
+    totalPresent,
     approvedCount,
     requiredApprovals,
     remainingApprovals,
     canClose,
+    presentEntries,
   };
 }
+
 
 

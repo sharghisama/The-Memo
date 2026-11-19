@@ -11,6 +11,7 @@ import {
   MailPlus,
   Pencil,
   Plus,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -18,10 +19,19 @@ import {
 } from 'lucide-react';
 import type {
   GroupMember,
+  LayoutPresetId,
   MeetingGroup,
   SavedMinutesFile,
+  SavedTemplateProfile,
+  TemplateConfig,
 } from '../types/minutes';
-import { isValidEmailFormat, normalizeEmail } from '../firebase/schemas';
+import { DEFAULT_TEMPLATE_CONFIG, LAYOUT_PRESETS } from '../data/presets';
+import {
+  DEFAULT_GROUP_TEMPLATE_ID,
+  DEFAULT_GROUP_TEMPLATE_NAME,
+  isValidEmailFormat,
+  normalizeEmail,
+} from '../firebase/schemas';
 import { LoadingSpinner } from './LoadingSpinner';
 import { handlePersianDigitInput, toPersianDigits } from '../utils/persianNumbers';
 
@@ -36,10 +46,14 @@ interface GroupManagementPanelProps {
   groups: MeetingGroup[];
   groupsLoading: boolean;
   sharedFiles: SavedMinutesFile[];
+  templates: SavedTemplateProfile[];
   onCreateGroup: (args: {
     name: string;
     description: string;
     defaultChairpersonEmail: string;
+    defaultTemplateId: string;
+    defaultTemplateName: string;
+    defaultTemplateConfig: TemplateConfig;
     members: GroupMember[];
   }) => Promise<string>;
   onUpdateGroup: (
@@ -48,12 +62,16 @@ interface GroupManagementPanelProps {
       name: string;
       description: string;
       defaultChairpersonEmail: string;
+      defaultTemplateId: string;
+      defaultTemplateName: string;
+      defaultTemplateConfig: TemplateConfig;
       members: GroupMember[];
     }
   ) => Promise<void>;
   onLeaveGroup: (groupId: string) => Promise<void>;
   onDeleteGroup: (groupId: string) => Promise<void>;
   onStartMinutesForGroup: (group: MeetingGroup) => void;
+  onOpenGroupAnalysis: (group: MeetingGroup) => void;
   onOpenMinutes: (file: SavedMinutesFile) => void;
 }
 
@@ -68,11 +86,13 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
   groups,
   groupsLoading,
   sharedFiles,
+  templates,
   onCreateGroup,
   onUpdateGroup,
   onLeaveGroup,
   onDeleteGroup,
   onStartMinutesForGroup,
+  onOpenGroupAnalysis,
   onOpenMinutes,
 }) => {
   const normalizedMyEmail = normalizeEmail(currentUserEmail);
@@ -90,6 +110,12 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
   const [groupDesc, setGroupDesc] = useState('');
   const [members, setMembers] = useState<GroupMember[]>([]);
   const [defaultChairEmail, setDefaultChairEmail] = useState('');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(DEFAULT_GROUP_TEMPLATE_ID);
+  const [preservedGroupTemplate, setPreservedGroupTemplate] = useState<{
+    id: string;
+    name: string;
+    config: TemplateConfig;
+  } | null>(null);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteName, setInviteName] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
@@ -165,12 +191,65 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     return sharedFiles.filter((f) => f.groupId === selectedGroup.id);
   }, [sharedFiles, selectedGroup]);
 
+  const builtInPresetOptions = useMemo(
+    () =>
+      (['modern', 'minimal', 'classic'] as LayoutPresetId[]).map((presetId) => ({
+        id: `preset_${presetId}`,
+        name: LAYOUT_PRESETS[presetId].name,
+        config: {
+          ...DEFAULT_TEMPLATE_CONFIG,
+          ...LAYOUT_PRESETS[presetId].patch,
+        } as TemplateConfig,
+      })),
+    []
+  );
+
+  const resolveSelectedTemplate = () => {
+    if (selectedTemplateId === DEFAULT_GROUP_TEMPLATE_ID) {
+      return {
+        defaultTemplateId: DEFAULT_GROUP_TEMPLATE_ID,
+        defaultTemplateName: DEFAULT_GROUP_TEMPLATE_NAME,
+        defaultTemplateConfig: DEFAULT_TEMPLATE_CONFIG,
+      };
+    }
+    const builtInMatch = builtInPresetOptions.find((opt) => opt.id === selectedTemplateId);
+    if (builtInMatch) {
+      return {
+        defaultTemplateId: builtInMatch.id,
+        defaultTemplateName: builtInMatch.name,
+        defaultTemplateConfig: builtInMatch.config,
+      };
+    }
+    const savedMatch = templates.find((tpl) => `saved_${tpl.id}` === selectedTemplateId);
+    if (savedMatch) {
+      return {
+        defaultTemplateId: `saved_${savedMatch.id}`,
+        defaultTemplateName: toPersianDigits(savedMatch.name),
+        defaultTemplateConfig: savedMatch.config,
+      };
+    }
+    if (preservedGroupTemplate && preservedGroupTemplate.id === selectedTemplateId) {
+      return {
+        defaultTemplateId: preservedGroupTemplate.id,
+        defaultTemplateName: preservedGroupTemplate.name,
+        defaultTemplateConfig: preservedGroupTemplate.config,
+      };
+    }
+    return {
+      defaultTemplateId: DEFAULT_GROUP_TEMPLATE_ID,
+      defaultTemplateName: DEFAULT_GROUP_TEMPLATE_NAME,
+      defaultTemplateConfig: DEFAULT_TEMPLATE_CONFIG,
+    };
+  };
+
   const resetForm = () => {
     setEditingGroupId(null);
     setGroupName('');
     setGroupDesc('');
     setMembers([]);
     setDefaultChairEmail('');
+    setSelectedTemplateId(DEFAULT_GROUP_TEMPLATE_ID);
+    setPreservedGroupTemplate(null);
     setInviteEmail('');
     setInviteName('');
     setFormError(null);
@@ -183,6 +262,8 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     setGroupDesc('');
     setMembers([]);
     setDefaultChairEmail('');
+    setSelectedTemplateId(DEFAULT_GROUP_TEMPLATE_ID);
+    setPreservedGroupTemplate(null);
     setInviteEmail('');
     setInviteName('');
     setFormError(null);
@@ -200,6 +281,21 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     setGroupDesc(toPersianDigits(group.description));
     setMembers(group.members.filter((m) => normalizeEmail(m.email) !== ownerMember.email));
     setDefaultChairEmail(group.defaultChairpersonEmail || '');
+    const currentTplId = group.defaultTemplateId || DEFAULT_GROUP_TEMPLATE_ID;
+    setSelectedTemplateId(currentTplId);
+    const isKnownOption =
+      currentTplId === DEFAULT_GROUP_TEMPLATE_ID ||
+      builtInPresetOptions.some((opt) => opt.id === currentTplId) ||
+      templates.some((tpl) => `saved_${tpl.id}` === currentTplId);
+    if (!isKnownOption && group.defaultTemplateConfig) {
+      setPreservedGroupTemplate({
+        id: currentTplId,
+        name: toPersianDigits(group.defaultTemplateName || 'قالب فعلی گروه'),
+        config: group.defaultTemplateConfig,
+      });
+    } else {
+      setPreservedGroupTemplate(null);
+    }
     setInviteEmail('');
     setInviteName('');
     setFormError(null);
@@ -246,6 +342,8 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
       return;
     }
 
+    const resolvedTemplate = resolveSelectedTemplate();
+
     setIsSubmitting(true);
     try {
       if (editingGroupId) {
@@ -253,9 +351,12 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
           name: groupName.trim(),
           description: groupDesc.trim(),
           defaultChairpersonEmail: defaultChairEmail,
+          defaultTemplateId: resolvedTemplate.defaultTemplateId,
+          defaultTemplateName: resolvedTemplate.defaultTemplateName,
+          defaultTemplateConfig: resolvedTemplate.defaultTemplateConfig,
           members: effectiveMembers,
         });
-        setFormSuccess('اطلاعات و اعضای گروه با موفقیت به‌روزرسانی شد.');
+        setFormSuccess('اطلاعات، قالب و اعضای گروه با موفقیت به‌روزرسانی شد.');
         setFormSuccessTarget('edit');
         setSelectedGroupId(editingGroupId);
       } else {
@@ -263,6 +364,9 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
           name: groupName.trim(),
           description: groupDesc.trim(),
           defaultChairpersonEmail: defaultChairEmail,
+          defaultTemplateId: resolvedTemplate.defaultTemplateId,
+          defaultTemplateName: resolvedTemplate.defaultTemplateName,
+          defaultTemplateConfig: resolvedTemplate.defaultTemplateConfig,
           members: effectiveMembers,
         });
         setFormSuccess('گروه جدید ایجاد شد و برای اعضای دعوت‌شده فعال است.');
@@ -474,6 +578,45 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
         </select>
       </div>
 
+      <div>
+        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+          انتخاب قالب پیش‌فرض صورت‌جلسات
+        </label>
+        <select
+          value={selectedTemplateId}
+          onChange={(e) => setSelectedTemplateId(e.target.value)}
+          className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
+        >
+          <option value={DEFAULT_GROUP_TEMPLATE_ID}>
+            {DEFAULT_GROUP_TEMPLATE_NAME}
+          </option>
+          <optgroup label="قالب‌های آماده چیدمان">
+            {builtInPresetOptions.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.name}
+              </option>
+            ))}
+          </optgroup>
+          {templates.length > 0 && (
+            <optgroup label="قالب‌های ذخیره‌شده من">
+              {templates.map((tpl) => (
+                <option key={tpl.id} value={`saved_${tpl.id}`}>
+                  {toPersianDigits(tpl.name)}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {preservedGroupTemplate && (
+            <option value={preservedGroupTemplate.id}>
+              {toPersianDigits(preservedGroupTemplate.name)} (قالب فعلی گروه)
+            </option>
+          )}
+        </select>
+        <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">
+          تمامی صورت‌جلسات این گروه به صورت پیش‌فرض با این قالب تنظیم می‌شوند و هر زمان قابل تغییر است.
+        </p>
+      </div>
+
       {formError && (
         <div className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-800">
           {formError}
@@ -659,6 +802,13 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>
+                      قالب پیش‌فرض:{' '}
+                      {toPersianDigits(
+                        selectedGroup.defaultTemplateName || DEFAULT_GROUP_TEMPLATE_NAME
+                      )}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
                       {toPersianDigits(selectedGroup.members.length)} عضو
                     </span>
                     <span aria-hidden="true">·</span>
@@ -676,6 +826,15 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
                   >
                     <FilePlus2 className="w-3.5 h-3.5" />
                     ایجاد صورت‌جلسه جدید
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenGroupAnalysis(selectedGroup)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 transition-colors"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    تحلیل
                   </button>
 
                   {selectedIsOwner && (

@@ -9,7 +9,6 @@ import type {
   MarginPreset,
   PageBorderStyle,
   PageSize,
-  MeetingMinutesData,
   SavedTemplateProfile,
   TemplateConfig,
 } from '../types/minutes';
@@ -19,7 +18,6 @@ import {
   LAYOUT_PRESETS,
   SAMPLE_LOGO_SVG_DATA_URL,
 } from '../data/presets';
-import { DocumentPreview, type DocumentCollaborationContext } from './DocumentPreview';
 import { handlePersianDigitInput, normalizeTemplateDigits, toPersianDigits } from '../utils/persianNumbers';
 
 interface SavedTemplatesPanelProps {
@@ -123,11 +121,10 @@ export const SavedTemplatesPanel: React.FC<SavedTemplatesPanelProps> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 min-w-0 w-full lg:h-full overflow-y-auto bg-slate-100/70 p-4 sm:p-6 lg:p-8 font-vazirmatn">
-      <div className="max-w-5xl mx-auto space-y-6 pb-10">
-        {/* Saved Profiles Section */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 shadow-sm">
+    <div className="space-y-5 pb-8 font-vazirmatn">
+      {/* Saved Profiles Section */}
+      <div className="space-y-4">
+        <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
           <h3 className="text-sm font-bold text-slate-900">ذخیره چیدمان و سربرگ فعلی</h3>
           <p className="text-xs text-slate-600 leading-relaxed">
             {isCloudSynced
@@ -141,12 +138,12 @@ export const SavedTemplatesPanel: React.FC<SavedTemplatesPanelProps> = ({
               value={templateName}
               onChange={(e) => handlePersianDigitInput(e, setTemplateName)}
               placeholder="نام قالب (مثلاً: سربرگ رسمی هیئت‌مدیره)"
-              className="flex-1 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+              className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
             />
             <button
               type="submit"
               disabled={!templateName.trim()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <BookmarkPlus className="w-4 h-4" />
               ذخیره قالب
@@ -154,7 +151,7 @@ export const SavedTemplatesPanel: React.FC<SavedTemplatesPanelProps> = ({
           </form>
         </section>
 
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 shadow-sm">
+        <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
           <h3 className="text-sm font-bold text-slate-900">قالب‌های ذخیره‌شده شما</h3>
 
           {profiles.length === 0 ? (
@@ -222,15 +219,15 @@ export const SavedTemplatesPanel: React.FC<SavedTemplatesPanelProps> = ({
       </div>
 
       {/* Design & Header Customization Settings */}
-      <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-6 shadow-sm">
-        <h2 className="text-base font-bold text-slate-900 border-b border-slate-100 pb-3">
+      <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-5">
+        <h2 className="text-sm font-bold text-slate-900 border-b border-slate-100 pb-2.5">
           تنظیمات سربرگ، چیدمان و ظاهر سند
         </h2>
 
         {/* Layout Presets */}
         <section className="space-y-3">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900">قالب‌های آماده چیدمان</h3>
+            <h3 className="text-xs font-bold text-slate-900">قالب‌های آماده چیدمان</h3>
             <button
               type="button"
               onClick={() => onChange(normalizeTemplateDigits(DEFAULT_TEMPLATE_CONFIG))}
@@ -241,7 +238,7 @@ export const SavedTemplatesPanel: React.FC<SavedTemplatesPanelProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {(Object.keys(LAYOUT_PRESETS) as LayoutPresetId[]).map((id) => {
               const preset = LAYOUT_PRESETS[id];
               const active = currentConfig.presetId === id;
@@ -671,7 +668,6 @@ export const SavedTemplatesPanel: React.FC<SavedTemplatesPanelProps> = ({
             ))}
           </div>
         </section>
-      </div>
       </div>
     </div>
   );

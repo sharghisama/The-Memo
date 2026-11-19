@@ -14,14 +14,14 @@ import {
   Mail,
   Printer,
   Save,
-  Sparkles,
+  UserCheck,
   Users,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { AnalysisWorkspace } from './components/AnalysisWorkspace';
-import { ContentEditorPanel, type MinutesCollabSettings } from './components/ContentEditorPanel';
+import { ContentEditorPanel } from './components/ContentEditorPanel';
 import {
   DocumentPreview,
   type DocumentCollaborationContext,
@@ -29,6 +29,10 @@ import {
 } from './components/DocumentPreview';
 import { GroupManagementPanel } from './components/GroupManagementPanel';
 import { LoadingSpinner } from './components/LoadingSpinner';
+import {
+  MeetingMembersPanel,
+  type MinutesCollabSettings,
+} from './components/MeetingMembersPanel';
 import { SavedFilesPanel } from './components/SavedFilesPanel';
 import { SavedTemplatesPanel } from './components/SavedTemplatesPanel';
 import {
@@ -58,7 +62,7 @@ import {
   toPersianDigits,
 } from './utils/persianNumbers';
 
-type WorkspaceTab = 'content' | 'design' | 'files' | 'groups' | 'analysis' | 'saved';
+type WorkspaceTab = 'content' | 'members' | 'design' | 'files' | 'groups' | 'analysis' | 'saved';
 type AuthStatus = 'checking' | 'signing-in' | 'authenticated' | 'unauthenticated';
 
 interface PendingEmailNotice {
@@ -153,6 +157,8 @@ export default function App() {
     setActiveCollabMinutesId,
     activeComments,
     activeApprovals,
+    activeChangeLogs,
+    collabLoading,
     saveMinutesFile,
     renameMinutesFile,
     deleteMinutesFile,
@@ -203,6 +209,11 @@ export default function App() {
     section: EditableSectionKey;
     nonce: number;
   } | null>(null);
+  const [analysisScopeRequest, setAnalysisScopeRequest] = useState<{
+    groupId: string;
+    nonce: number;
+  } | null>(null);
+  const [filesTabNonce, setFilesTabNonce] = useState<number>(0);
   const [isDesktopLayout, setIsDesktopLayout] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true
   );
@@ -296,7 +307,10 @@ export default function App() {
     !activeFile || activeFile.source === 'personal' || activeFile.creatorUid === user?.uid
   );
   const activeIsChairperson = Boolean(
-    activeFile && userEmail && activeFile.chairpersonEmail === userEmail
+    activeFile &&
+      userEmail &&
+      activeFile.chairpersonEmail &&
+      activeFile.chairpersonEmail === userEmail
   );
   const activeCanEdit = !activeIsClosed && (!activeFile || activeIsCreator || activeIsChairperson);
 
@@ -655,6 +669,13 @@ export default function App() {
       .no-print {
         display: none !important;
       }
+      .print-only {
+        display: block !important;
+      }
+      .print-sig-card {
+        border-color: #e2e8f0 !important;
+        background-color: #ffffff !important;
+      }
       @media print {
         body {
           padding: 0 !important;
@@ -800,8 +821,8 @@ export default function App() {
     setDraftCollab({
       groupId: '',
       groupName: '',
-      chairpersonEmail: userEmail || '',
-      chairpersonName: toPersianDigits(user?.displayName || userEmail || ''),
+      chairpersonEmail: '',
+      chairpersonName: '',
       participants: userEmail
         ? [{ email: userEmail, name: toPersianDigits(user?.displayName || userEmail) }]
         : [],
@@ -811,11 +832,15 @@ export default function App() {
 
   const handleStartMinutesForGroup = (group: MeetingGroup) => {
     const myName = toPersianDigits(user?.displayName || userEmail || 'دبیر جلسه');
-    const chairEmail = group.defaultChairpersonEmail || userEmail || '';
-    const chairMember = group.members.find((m) => normalizeEmail(m.email) === chairEmail);
-    const chairName = toPersianDigits(
-      chairMember?.name || (chairEmail === userEmail ? myName : chairEmail)
-    );
+    const chairEmail = normalizeEmail(group.defaultChairpersonEmail || '');
+    const chairMember = chairEmail
+      ? group.members.find((m) => normalizeEmail(m.email) === chairEmail)
+      : undefined;
+    const chairName = chairEmail
+      ? toPersianDigits(
+          chairMember?.name || (chairEmail === userEmail ? myName : chairEmail)
+        )
+      : '';
     const todayPersian = toPersianDigits(new Intl.DateTimeFormat('fa-IR').format(new Date()));
 
     setActiveFileId(null);
@@ -829,24 +854,29 @@ export default function App() {
         name: toPersianDigits(m.name || ''),
       })),
     });
+    setTemplateConfig(
+      normalizeConfig(group.defaultTemplateConfig || DEFAULT_TEMPLATE_CONFIG)
+    );
     setMinutesData(
       normalizeMeetingMinutesDigits({
         ...EMPTY_MINUTES_DATA,
         title: `صورت‌جلسه ${group.name}`,
         date: todayPersian,
-        chairperson: chairName,
+        chairperson: '',
         secretary: myName,
         attendees: group.members.map((m, idx) => ({
           id: `att-${Date.now()}-${idx}`,
           name: toPersianDigits(m.name || m.email),
-          role: normalizeEmail(m.email) === chairEmail ? 'رئیس جلسه' : 'عضو گروه',
+          role: chairEmail && normalizeEmail(m.email) === chairEmail ? 'رئیس جلسه' : 'عضو گروه',
+          email: normalizeEmail(m.email),
+          status: 'present' as const,
           present: true,
         })),
         signatories: group.members.map((m, idx) => ({
           id: `sig-${Date.now()}-${idx}`,
           name: toPersianDigits(m.name || m.email),
           role:
-            normalizeEmail(m.email) === chairEmail
+            chairEmail && normalizeEmail(m.email) === chairEmail
               ? 'رئیس جلسه'
               : normalizeEmail(m.email) === userEmail
                 ? 'دبیر جلسه'
@@ -897,13 +927,22 @@ export default function App() {
           currentUserUid: user.uid,
           currentUserEmail: userEmail,
           isChairperson: activeIsChairperson,
+          chairpersonEmail: activeFile.chairpersonEmail,
           chairpersonName: activeFile.chairpersonName,
           createdAtLabel: activeFile.createdAtLabel,
           closedAtLabel: activeFile.closedAtLabel,
           closedByName: activeFile.closedByName,
           participants: activeFile.participants,
+          participantEmails: activeFile.participantEmails,
+          savedAttendees: activeFile.minutesData.attendees,
+          savedSignatories: activeFile.minutesData.signatories,
+          hasUnsavedAttendanceChanges:
+            JSON.stringify(minutesData.attendees || []) !==
+            JSON.stringify(activeFile.minutesData.attendees || []),
           comments: activeComments,
           approvals: activeApprovals,
+          changeLogs: activeChangeLogs,
+          isLoadingApprovals: collabLoading,
           onAddComment: (sectionKey, text) =>
             addSectionComment(activeFile.id, sectionKey, text),
           onDeleteComment: (commentId) => deleteSectionComment(activeFile.id, commentId),
@@ -979,20 +1018,32 @@ export default function App() {
   const presetLabel = LAYOUT_PRESETS[templateConfig.presetId]?.name ?? 'سفارشی';
   const combinedError = bannerError || authError;
   const openFilesCount = cloudFiles.filter((f) => f.status !== 'closed').length;
-  const isFullWorkspaceTab = activeTab === 'groups' || activeTab === 'analysis' || activeTab === 'saved';
+  const isFullWorkspaceTab = activeTab === 'groups' || activeTab === 'analysis';
+
+  const handlePreviewEditSection = (section: EditableSectionKey) => {
+    if (section === 'attendees' || section === 'signatories') {
+      setActiveTab('members');
+    } else {
+      setActiveTab('content');
+    }
+    setExternalJumpRequest({ section, nonce: Date.now() });
+  };
 
   const railTabs: {
     key: WorkspaceTab;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     count?: number;
+    openBadgeCount?: number;
   }[] = [
     { key: 'content', label: 'محتوای صورت‌جلسه', icon: FileText },
+    { key: 'members', label: 'اعضای جلسه', icon: UserCheck },
+    { key: 'saved', label: 'قالب‌های من', icon: BookmarkCheck },
     {
       key: 'files',
       label: 'مدیریت صورت‌جلسات',
       icon: FolderKanban,
-      count: user ? cloudFiles.length : undefined,
+      openBadgeCount: user && openFilesCount > 0 ? openFilesCount : undefined,
     },
     {
       key: 'groups',
@@ -1000,13 +1051,6 @@ export default function App() {
       icon: Users,
       count: user ? groups.length : undefined,
     },
-    {
-      key: 'analysis',
-      label: 'بخش تحلیل',
-      icon: Sparkles,
-      count: user && cloudFiles.length > 0 ? cloudFiles.length : undefined,
-    },
-    { key: 'saved', label: 'قالب‌های من', icon: BookmarkCheck },
   ];
 
   if (authStatus === 'checking') {
@@ -1124,7 +1168,7 @@ export default function App() {
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
           >
             <FilePlus2 className="w-3.5 h-3.5" />
-            صورت‌جلسه جدید
+            جدید
           </button>
 
           {user && (!activeFile || activeCanEdit) && (
@@ -1145,14 +1189,9 @@ export default function App() {
               ) : (
                 <Save className="w-3.5 h-3.5" />
               )}
-              {justSavedCloud
-                ? 'ذخیره شد'
-                : activeFileId
-                  ? 'ذخیره تغییرات'
-                  : 'ذخیره در حساب'}
+              {justSavedCloud ? 'ذخیره شد' : 'ذخیره'}
             </button>
           )}
-
 
           {authStatus === 'authenticated' && user ? (
             <div className="flex items-center gap-2 border-r border-slate-200 pr-2.5 mr-0.5 shrink-0">
@@ -1316,7 +1355,14 @@ export default function App() {
             <button
               key={item.key}
               type="button"
-              onClick={() => setActiveTab(item.key)}
+              onClick={() => {
+                setAnalysisScopeRequest(null);
+                setExternalJumpRequest(null);
+                if (item.key === 'files') {
+                  setFilesTabNonce((n) => n + 1);
+                }
+                setActiveTab(item.key);
+              }}
               className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-blue-50 text-blue-800 font-bold border border-blue-200'
@@ -1327,6 +1373,14 @@ export default function App() {
                 className={`w-4 h-4 shrink-0 ${active ? 'text-blue-700' : 'text-slate-500'}`}
               />
               <span>{item.label}</span>
+              {typeof item.openBadgeCount === 'number' && item.openBadgeCount > 0 && (
+                <span
+                  title={`${toPersianDigits(item.openBadgeCount)} صورت‌جلسه باز`}
+                  className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none tabular-nums"
+                >
+                  {toPersianDigits(item.openBadgeCount)}
+                </span>
+              )}
               {typeof item.count === 'number' && item.count > 0 && (
                 <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
                   ({toPersianDigits(item.count)})
@@ -1352,14 +1406,19 @@ export default function App() {
               groups={groups}
               groupsLoading={groupsLoading}
               sharedFiles={cloudFiles.filter((f) => f.source === 'shared')}
+              templates={activeProfiles}
               onCreateGroup={createGroup}
               onUpdateGroup={updateGroup}
               onLeaveGroup={leaveGroup}
               onDeleteGroup={deleteGroup}
               onStartMinutesForGroup={handleStartMinutesForGroup}
+              onOpenGroupAnalysis={(group) => {
+                setAnalysisScopeRequest({ groupId: group.id, nonce: Date.now() });
+                setActiveTab('analysis');
+              }}
               onOpenMinutes={handleOpenCloudFile}
             />
-          ) : activeTab === 'analysis' ? (
+          ) : (
             <AnalysisWorkspace
               isAuthenticated={Boolean(user)}
               authReady={authReady}
@@ -1370,16 +1429,7 @@ export default function App() {
               files={cloudFiles}
               filesLoading={filesLoading}
               onOpenMinutes={handleOpenCloudFile}
-            />
-          ) : (
-            <SavedTemplatesPanel
-              currentConfig={templateConfig}
-              onChange={setTemplateConfig}
-              profiles={activeProfiles}
-              isCloudSynced={Boolean(user)}
-              onSaveProfile={(name) => void handleSaveProfile(name)}
-              onApplyProfile={(cfg) => setTemplateConfig(normalizeConfig(cfg))}
-              onDeleteProfile={(id) => void handleDeleteProfile(id)}
+              initialGroupScopeRequest={analysisScopeRequest}
             />
           )
         ) : activeTab === 'content' && !isDesktopLayout ? (
@@ -1389,17 +1439,10 @@ export default function App() {
                 data={minutesData}
                 organizationName={templateConfig.organizationName}
                 onChange={setMinutesData}
-                isAuthenticated={Boolean(user)}
-                currentUserEmail={userEmail}
-                currentUserName={user?.displayName || userEmail || 'خودم'}
-                groups={groups}
-                collabSettings={draftCollab}
-                onCollabChange={setDraftCollab}
                 isReadOnly={Boolean(activeFile && !activeCanEdit)}
                 isClosed={activeIsClosed}
                 closedAtLabel={activeFile?.closedAtLabel || ''}
                 closedByName={activeFile?.closedByName || ''}
-                onNavigateToGroups={() => setActiveTab('groups')}
                 externalJumpRequest={externalJumpRequest}
                 renderLivePreview={(onEditSection) => (
                   <section className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden">
@@ -1500,7 +1543,15 @@ export default function App() {
                           zoom={zoom}
                           collaboration={collaborationContext}
                           onEditSection={
-                            !activeFile || activeCanEdit ? onEditSection : undefined
+                            !activeFile || activeCanEdit
+                              ? (section) => {
+                                  if (section === 'attendees' || section === 'signatories') {
+                                    handlePreviewEditSection(section);
+                                  } else {
+                                    onEditSection(section);
+                                  }
+                                }
+                              : undefined
                           }
                         />
                       </div>
@@ -1523,18 +1574,39 @@ export default function App() {
                     data={minutesData}
                     organizationName={templateConfig.organizationName}
                     onChange={setMinutesData}
+                    isReadOnly={Boolean(activeFile && !activeCanEdit)}
+                    isClosed={activeIsClosed}
+                    closedAtLabel={activeFile?.closedAtLabel || ''}
+                    closedByName={activeFile?.closedByName || ''}
+                    externalJumpRequest={externalJumpRequest}
+                  />
+                ) : activeTab === 'members' ? (
+                  <MeetingMembersPanel
+                    data={minutesData}
+                    onChange={setMinutesData}
                     isAuthenticated={Boolean(user)}
                     currentUserEmail={userEmail}
                     currentUserName={user?.displayName || userEmail || 'خودم'}
                     groups={groups}
                     collabSettings={draftCollab}
                     onCollabChange={setDraftCollab}
+                    onApplyTemplateConfig={(cfg) => setTemplateConfig(normalizeConfig(cfg))}
                     isReadOnly={Boolean(activeFile && !activeCanEdit)}
                     isClosed={activeIsClosed}
                     closedAtLabel={activeFile?.closedAtLabel || ''}
                     closedByName={activeFile?.closedByName || ''}
                     onNavigateToGroups={() => setActiveTab('groups')}
                     externalJumpRequest={externalJumpRequest}
+                  />
+                ) : activeTab === 'saved' ? (
+                  <SavedTemplatesPanel
+                    currentConfig={templateConfig}
+                    onChange={setTemplateConfig}
+                    profiles={activeProfiles}
+                    isCloudSynced={Boolean(user)}
+                    onSaveProfile={(name) => void handleSaveProfile(name)}
+                    onApplyProfile={(cfg) => setTemplateConfig(normalizeConfig(cfg))}
+                    onDeleteProfile={(id) => void handleDeleteProfile(id)}
                   />
                 ) : (
                   <SavedFilesPanel
@@ -1565,6 +1637,7 @@ export default function App() {
                         setActiveFileId(null);
                       }
                     }}
+                    defaultFilterNonce={filesTabNonce}
                   />
                 )}
               </div>
@@ -1678,9 +1751,11 @@ export default function App() {
                     zoom={zoom}
                     collaboration={collaborationContext}
                     onEditSection={
-                      activeTab === 'content' && (!activeFile || activeCanEdit)
-                        ? (section) =>
-                            setExternalJumpRequest({ section, nonce: Date.now() })
+                      (activeTab === 'content' ||
+                        activeTab === 'members' ||
+                        activeTab === 'saved') &&
+                      (!activeFile || activeCanEdit)
+                        ? handlePreviewEditSection
                         : undefined
                     }
                   />

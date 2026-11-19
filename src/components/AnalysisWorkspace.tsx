@@ -60,6 +60,7 @@ interface AnalysisWorkspaceProps {
   files: SavedMinutesFile[];
   filesLoading: boolean;
   onOpenMinutes: (file: SavedMinutesFile) => void;
+  initialGroupScopeRequest?: { groupId: string; nonce: number } | null;
 }
 
 type SearchTargetFilter = 'all' | 'people' | 'resolutions' | 'decisions' | 'summary' | 'agenda';
@@ -318,10 +319,20 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
   files,
   filesLoading,
   onOpenMinutes,
+  initialGroupScopeRequest,
 }) => {
   // Mandatory scope choice ("تحلیل کجا؟"): null by default so groups never mix automatically
-  const [selectedScope, setSelectedScope] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedScope, setSelectedScope] = useState<string | null>(
+    () => initialGroupScopeRequest?.groupId || null
+  );
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    initialGroupScopeRequest?.groupId
+      ? files.filter((f) => f.groupId === initialGroupScopeRequest.groupId).map((f) => f.id)
+      : []
+  );
+  const lastAppliedScopeNonceRef = useRef<number | null>(
+    initialGroupScopeRequest?.nonce ?? null
+  );
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'closed'>('all');
   const [groupFilter, setGroupFilter] = useState<string>('all');
@@ -407,6 +418,13 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
     setChatError(null);
     setCopiedSearchResults(false);
   };
+
+  useEffect(() => {
+    if (!isAuthenticated || !initialGroupScopeRequest?.groupId) return;
+    if (lastAppliedScopeNonceRef.current === initialGroupScopeRequest.nonce) return;
+    lastAppliedScopeNonceRef.current = initialGroupScopeRequest.nonce;
+    handleSelectScope(initialGroupScopeRequest.groupId);
+  }, [initialGroupScopeRequest, isAuthenticated]);
 
   const handleResetScope = () => {
     setSelectedScope(null);

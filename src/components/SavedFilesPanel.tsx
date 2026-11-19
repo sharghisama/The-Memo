@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Download,
@@ -168,6 +168,7 @@ interface SavedFilesPanelProps {
   onDownloadFilePdf: (file: SavedMinutesFile) => Promise<void>;
   onRenameFile: (fileId: string, newName: string) => Promise<void>;
   onDeleteFile: (fileId: string) => Promise<void>;
+  defaultFilterNonce?: number;
 }
 
 export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
@@ -185,10 +186,11 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
   onDownloadFilePdf,
   onRenameFile,
   onDeleteFile,
+  defaultFilterNonce,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('all');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('open');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -197,6 +199,12 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
     format: 'word' | 'pdf';
   } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (defaultFilterNonce !== undefined) {
+      setStatusFilter('open');
+    }
+  }, [defaultFilterNonce]);
 
   const normalizedMyEmail = normalizeEmail(currentUserEmail);
 
@@ -331,9 +339,9 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
         <div className="grid grid-cols-3 gap-1 p-0.5 rounded-md bg-slate-200/70 tabular-nums">
           {(
             [
-              ['all', `همه (${toPersianDigits(statusCounts.all)})`],
               ['open', `باز (${toPersianDigits(statusCounts.open)})`],
               ['closed', `بسته (${toPersianDigits(statusCounts.closed)})`],
+              ['all', `همه (${toPersianDigits(statusCounts.all)})`],
             ] as [StatusFilter, string][]
           ).map(([key, label]) => (
             <button

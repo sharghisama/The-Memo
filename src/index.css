@@ -43,6 +43,10 @@
   background: rgba(100, 116, 139, 0.65);
 }
 
+.print-only {
+  display: none;
+}
+
 @media print {
   html,
   body,
@@ -52,7 +56,9 @@
   section,
   .print-canvas-scroll,
   .print-sheet-wrapper,
+  .print-zoom-frame,
   .print-zoom-shell {
+    position: static !important;
     height: auto !important;
     min-height: 0 !important;
     max-height: none !important;
@@ -71,6 +77,13 @@
   }
   .no-print {
     display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-sig-card {
+    border-color: #e2e8f0 !important;
+    background-color: #ffffff !important;
   }
   .print-sheet {
     width: 100% !important;

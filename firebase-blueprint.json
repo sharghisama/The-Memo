@@ -183,6 +183,18 @@
           "type": "string",
           "maxLength": 254
         },
+        "defaultTemplateId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "defaultTemplateName": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "defaultTemplateConfig": {
+          "type": "object",
+          "description": "Default letterhead and layout template configuration applied to new minutes in this group."
+        },
         "memberEmails": {
           "type": "array",
           "description": "Lowercase member emails (bounded <= 50) including ownerEmail."
@@ -280,8 +292,8 @@
         },
         "chairpersonEmail": {
           "type": "string",
-          "minLength": 3,
-          "maxLength": 254
+          "maxLength": 254,
+          "description": "Optional lowercase chairperson email; empty string until assigned."
         },
         "chairpersonName": {
           "type": "string",
@@ -485,6 +497,78 @@
         "approvedAtLabel",
         "approvedAt"
       ]
+    },
+    "MinutesChangeLog": {
+      "title": "MinutesChangeLog",
+      "description": "Immutable audit log entry recording non-template changes on a shared meeting minutes.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "minutesId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "actorEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "actionType": {
+          "type": "string",
+          "enum": ["created", "updated", "renamed", "members_synced", "closed"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "changes": {
+          "type": "array",
+          "description": "Bounded list of human-readable Persian change items (1..25 items, each <= 240 chars)."
+        },
+        "participantEmails": {
+          "type": "array",
+          "description": "Synced lowercase participant emails from parent SharedMinutes (1..60)."
+        },
+        "createdAtLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "minutesId",
+        "actorUid",
+        "actorEmail",
+        "actorName",
+        "actionType",
+        "summary",
+        "changes",
+        "participantEmails",
+        "createdAtLabel",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -515,6 +599,10 @@
     "/minutes/{minutesId}/approvals/{approverUid}": {
       "schema": { "$ref": "#/entities/MinutesApproval" },
       "description": "Stores immutable participant approvals (signatures) for shared meeting minutes."
+    },
+    "/minutes/{minutesId}/changeLogs/{logId}": {
+      "schema": { "$ref": "#/entities/MinutesChangeLog" },
+      "description": "Stores immutable audit log entries for non-template changes on shared meeting minutes."
     }
   }
 }
