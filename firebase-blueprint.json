@@ -1,0 +1,520 @@
+{
+  "entities": {
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Private user account metadata for authenticated Google users.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "photoURL", "createdAt", "updatedAt"]
+    },
+    "MinutesFile": {
+      "title": "MinutesFile",
+      "description": "Legacy personal meeting minutes document saved per user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "organizationName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "meetingDate": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "lastExportedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "minutesData": {
+          "type": "object",
+          "description": "Structured meeting minutes content."
+        },
+        "templateConfig": {
+          "type": "object",
+          "description": "Layout, letterhead, logo, typography, and section visibility settings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "fileName",
+        "title",
+        "organizationName",
+        "meetingDate",
+        "lastExportedAt",
+        "minutesData",
+        "templateConfig",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TemplateProfile": {
+      "title": "TemplateProfile",
+      "description": "A reusable letterhead and layout template saved by the user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "createdAtLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "config": {
+          "type": "object",
+          "description": "Layout, letterhead, logo, typography, and section visibility settings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "createdAtLabel", "config", "createdAt", "updatedAt"]
+    },
+    "MeetingGroup": {
+      "title": "MeetingGroup",
+      "description": "A team or committee group with email-invited members and an optional default chairperson.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "ownerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "defaultChairpersonEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "memberEmails": {
+          "type": "array",
+          "description": "Lowercase member emails (bounded <= 50) including ownerEmail."
+        },
+        "members": {
+          "type": "array",
+          "description": "Structured group member entries (bounded <= 50)."
+        },
+        "createdAtLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "ownerId",
+        "ownerEmail",
+        "ownerName",
+        "defaultChairpersonEmail",
+        "memberEmails",
+        "members",
+        "createdAtLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedMinutes": {
+      "title": "SharedMinutes",
+      "description": "Collaborative meeting minutes shared with group or email-invited participants, with secretary/chairperson edit permissions and chairperson-only closing lock.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "organizationName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "meetingDate": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "lastExportedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "closed"]
+        },
+        "groupId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "groupName": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "creatorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "creatorEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "creatorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "chairpersonEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "chairpersonName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "participantEmails": {
+          "type": "array",
+          "description": "Lowercase participant emails (bounded <= 60)."
+        },
+        "participants": {
+          "type": "array",
+          "description": "Structured participant entries (bounded <= 60)."
+        },
+        "minutesData": {
+          "type": "object"
+        },
+        "templateConfig": {
+          "type": "object"
+        },
+        "createdAtLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "closedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "closedAtLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "closedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "closedByEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "closedByName": {
+          "type": "string",
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "id",
+        "fileName",
+        "title",
+        "organizationName",
+        "meetingDate",
+        "lastExportedAt",
+        "status",
+        "groupId",
+        "groupName",
+        "creatorUid",
+        "creatorEmail",
+        "creatorName",
+        "chairpersonEmail",
+        "chairpersonName",
+        "participantEmails",
+        "participants",
+        "minutesData",
+        "templateConfig",
+        "createdAtLabel",
+        "createdAt",
+        "updatedAt",
+        "closedAt",
+        "closedAtLabel",
+        "closedByUid",
+        "closedByEmail",
+        "closedByName"
+      ]
+    },
+    "MinutesComment": {
+      "title": "MinutesComment",
+      "description": "Participant comment attached to one of the four primary sections of a shared meeting minutes.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "minutesId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "sectionKey": {
+          "type": "string",
+          "enum": ["agenda", "summary", "resolutions", "decisions"]
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "authorEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "authorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "participantEmails": {
+          "type": "array",
+          "description": "Synced lowercase participant emails from parent SharedMinutes."
+        },
+        "createdAtLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "minutesId",
+        "sectionKey",
+        "authorUid",
+        "authorEmail",
+        "authorName",
+        "text",
+        "participantEmails",
+        "createdAtLabel",
+        "createdAt"
+      ]
+    },
+    "MinutesApproval": {
+      "title": "MinutesApproval",
+      "description": "Immutable digital approval (signature) by a participant on a shared meeting minutes.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "minutesId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "participantEmails": {
+          "type": "array",
+          "description": "Synced lowercase participant emails from parent SharedMinutes."
+        },
+        "approvedAtLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "approvedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "minutesId",
+        "uid",
+        "email",
+        "name",
+        "participantEmails",
+        "approvedAtLabel",
+        "approvedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Stores isolated private profile info for an authenticated user (docId is 'profile')."
+    },
+    "/users/{userId}/minutesFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/MinutesFile" },
+      "description": "Stores legacy personal meeting minutes files."
+    },
+    "/users/{userId}/templates/{templateId}": {
+      "schema": { "$ref": "#/entities/TemplateProfile" },
+      "description": "Stores each user's saved letterhead and formatting template profiles."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/MeetingGroup" },
+      "description": "Stores collaborative groups and email-invited members."
+    },
+    "/minutes/{minutesId}": {
+      "schema": { "$ref": "#/entities/SharedMinutes" },
+      "description": "Stores collaborative meeting minutes shared with groups or invited members."
+    },
+    "/minutes/{minutesId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/MinutesComment" },
+      "description": "Stores section-level comments on shared meeting minutes."
+    },
+    "/minutes/{minutesId}/approvals/{approverUid}": {
+      "schema": { "$ref": "#/entities/MinutesApproval" },
+      "description": "Stores immutable participant approvals (signatures) for shared meeting minutes."
+    }
+  }
+}

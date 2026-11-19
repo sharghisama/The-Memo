@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    font-family: "Vazirmatn", system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    font-family: "Vazirmatn", system-ui, -apple-system, sans-serif;
+    direction: rtl;
+  }
+}
+
+.font-vazirmatn {
+  font-family: "Vazirmatn", system-ui, sans-serif;
+}
+
+.font-naskh {
+  font-family: "Noto Naskh Arabic", "Vazirmatn", serif;
+}
+
+.font-tahoma {
+  font-family: Tahoma, "Vazirmatn", sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom clean scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.65);
+}
+
+@media print {
+  html,
+  body,
+  #root,
+  #root > div,
+  main,
+  section,
+  .print-canvas-scroll,
+  .print-sheet-wrapper,
+  .print-zoom-shell {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    width: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    transform: none !important;
+    background: #ffffff !important;
+    display: block !important;
+  }
+  body {
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-sheet {
+    width: 100% !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    margin: 0 !important;
+    transform: none !important;
+    display: block !important;
+  }
+  .print-sheet-inner {
+    border: none !important;
+    padding: 0 !important;
+    display: block !important;
+  }
+}

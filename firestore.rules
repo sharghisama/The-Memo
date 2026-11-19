@@ -1,0 +1,724 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default-deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUserWithEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() >= 3;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    function isValidTemplateConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasOnly([
+          'presetId',
+          'organizationName',
+          'departmentName',
+          'topPhrase',
+          'logoDataUrl',
+          'logoPosition',
+          'logoSize',
+          'headerStyle',
+          'showMetaFields',
+          'pageSize',
+          'margins',
+          'pageBorder',
+          'accentColor',
+          'fontFamily',
+          'fontSizePt',
+          'lineSpacing',
+          'attendeesDisplay',
+          'signatureColumns',
+          'footerText',
+          'showPageNumber',
+          'sections'
+        ])
+        && cfg.organizationName is string && cfg.organizationName.size() <= 200
+        && (cfg.logoDataUrl == null || (cfg.logoDataUrl is string && cfg.logoDataUrl.size() <= 350000))
+        && cfg.logoSize is number && cfg.logoSize >= 20 && cfg.logoSize <= 200
+        && cfg.showMetaFields is map
+        && cfg.showMetaFields.keys().hasOnly(['number', 'date', 'time', 'location', 'attachment'])
+        && cfg.accentColor is string && cfg.accentColor.size() <= 20
+        && cfg.fontSizePt is number && cfg.fontSizePt >= 8 && cfg.fontSizePt <= 24
+        && cfg.signatureColumns in [2, 3, 4]
+        && cfg.footerText is string && cfg.footerText.size() <= 400
+        && cfg.showPageNumber is bool
+        && cfg.sections is list && cfg.sections.size() <= 12;
+    }
+
+    function isValidMinutesData(md) {
+      return md is map
+        && md.keys().hasOnly([
+          'title',
+          'documentNumber',
+          'date',
+          'startTime',
+          'endTime',
+          'location',
+          'attachment',
+          'chairperson',
+          'secretary',
+          'attendees',
+          'agendaItems',
+          'summary',
+          'resolutions',
+          'decisions',
+          'nextMeeting',
+          'signatories'
+        ])
+        && md.title is string && md.title.size() <= 300
+        && md.date is string && md.date.size() <= 60
+        && md.attendees is list && md.attendees.size() <= 100
+        && md.agendaItems is list && md.agendaItems.size() <= 60
+        && md.summary is string && md.summary.size() <= 50000
+        && md.resolutions is list && md.resolutions.size() <= 60
+        && md.decisions is list && md.decisions.size() <= 100
+        && md.nextMeeting is string && md.nextMeeting.size() <= 4000
+        && md.signatories is list && md.signatories.size() <= 30;
+    }
+
+    function isValidUserPrivateProfile(data, userId) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.email is string && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.photoURL is string && data.photoURL.size() <= 1024
+        && (data.createdAt is timestamp || data.createdAt == request.time)
+        && (data.updatedAt is timestamp || data.updatedAt == request.time);
+    }
+
+    function canCreateUserPrivateProfile(data, userId) {
+      return isValidUserPrivateProfile(data, userId)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function canUpdateUserPrivateProfile(data, prev, userId) {
+      return isValidUserPrivateProfile(data, userId)
+        && data.uid == prev.uid
+        && data.createdAt == prev.createdAt
+        && data.updatedAt == request.time
+        && data.diff(prev).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt']);
+    }
+
+    function isValidMinutesFile(data, userId, fileId) {
+      return data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'fileName',
+          'title',
+          'organizationName',
+          'meetingDate',
+          'lastExportedAt',
+          'minutesData',
+          'templateConfig',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id == fileId
+        && data.ownerId == userId
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.title is string && data.title.size() <= 300
+        && data.organizationName is string && data.organizationName.size() <= 200
+        && data.meetingDate is string && data.meetingDate.size() <= 60
+        && data.lastExportedAt is string && data.lastExportedAt.size() <= 60
+        && isValidMinutesData(data.minutesData)
+        && isValidTemplateConfig(data.templateConfig)
+        && (data.createdAt is timestamp || data.createdAt == request.time)
+        && (data.updatedAt is timestamp || data.updatedAt == request.time);
+    }
+
+    function canCreateMinutesFile(data, userId, fileId) {
+      return isValidMinutesFile(data, userId, fileId)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function canUpdateMinutesFile(data, prev, userId, fileId) {
+      return isValidMinutesFile(data, userId, fileId)
+        && data.id == prev.id
+        && data.ownerId == prev.ownerId
+        && data.createdAt == prev.createdAt
+        && data.updatedAt == request.time
+        && data.diff(prev).affectedKeys().hasOnly([
+          'fileName',
+          'title',
+          'organizationName',
+          'meetingDate',
+          'lastExportedAt',
+          'minutesData',
+          'templateConfig',
+          'updatedAt'
+        ]);
+    }
+
+    function isValidTemplateProfile(data, userId, templateId) {
+      return data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'name',
+          'createdAtLabel',
+          'config',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id == templateId
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 150
+        && data.createdAtLabel is string && data.createdAtLabel.size() <= 60
+        && isValidTemplateConfig(data.config)
+        && (data.createdAt is timestamp || data.createdAt == request.time)
+        && (data.updatedAt is timestamp || data.updatedAt == request.time);
+    }
+
+    function canCreateTemplateProfile(data, userId, templateId) {
+      return isValidTemplateProfile(data, userId, templateId)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function canUpdateTemplateProfile(data, prev, userId, templateId) {
+      return isValidTemplateProfile(data, userId, templateId)
+        && data.id == prev.id
+        && data.ownerId == prev.ownerId
+        && data.createdAt == prev.createdAt
+        && data.updatedAt == request.time
+        && data.diff(prev).affectedKeys().hasOnly(['name', 'config', 'updatedAt']);
+    }
+
+    function isValidGroup(data, groupId) {
+      return data.keys().hasOnly([
+          'id',
+          'name',
+          'description',
+          'ownerId',
+          'ownerEmail',
+          'ownerName',
+          'defaultChairpersonEmail',
+          'memberEmails',
+          'members',
+          'createdAtLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id == groupId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 150
+        && data.description is string && data.description.size() <= 500
+        && isValidId(data.ownerId)
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && data.ownerName is string && data.ownerName.size() <= 120
+        && data.defaultChairpersonEmail is string && data.defaultChairpersonEmail.size() <= 254
+        && data.memberEmails is list
+        && data.memberEmails.size() >= 1
+        && data.memberEmails.size() <= 50
+        && data.memberEmails[0] is string
+        && data.members is list
+        && data.members.size() >= 1
+        && data.members.size() <= 50
+        && data.members[0] is map
+        && data.createdAtLabel is string && data.createdAtLabel.size() <= 60
+        && (data.createdAt is timestamp || data.createdAt == request.time)
+        && (data.updatedAt is timestamp || data.updatedAt == request.time);
+    }
+
+    function canReadGroup(data, uid, email) {
+      return data.ownerId == uid || email in data.memberEmails;
+    }
+
+    function canCreateGroup(data, groupId, uid, email) {
+      return isValidGroup(data, groupId)
+        && data.ownerId == uid
+        && data.ownerEmail == email
+        && email in data.memberEmails
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function canUpdateGroup(data, prev, groupId, uid, email) {
+      return isValidGroup(data, groupId)
+        && data.id == prev.id
+        && data.ownerId == prev.ownerId
+        && data.ownerEmail == prev.ownerEmail
+        && data.createdAt == prev.createdAt
+        && data.createdAtLabel == prev.createdAtLabel
+        && data.updatedAt == request.time
+        && prev.ownerEmail in data.memberEmails
+        && (
+          // Action 1: Group creator (owner) manages full group details & members
+          (
+            prev.ownerId == uid
+            && email in data.memberEmails
+            && data.diff(prev).affectedKeys().hasOnly([
+              'name',
+              'description',
+              'defaultChairpersonEmail',
+              'memberEmails',
+              'members',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Group chairperson adds or removes members
+          (
+            prev.defaultChairpersonEmail != ''
+            && email == prev.defaultChairpersonEmail
+            && email in data.memberEmails
+            && data.diff(prev).affectedKeys().hasOnly([
+              'memberEmails',
+              'members',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 3: Invited member leaves the group themselves (self-removal only)
+          (
+            email in prev.memberEmails
+            && email != prev.ownerEmail
+            && email != prev.defaultChairpersonEmail
+            && !(email in data.memberEmails)
+            && data.memberEmails.size() == prev.memberEmails.size() - 1
+            && prev.memberEmails.hasAll(data.memberEmails)
+            && data.members.size() == prev.members.size() - 1
+            && prev.members.hasAll(data.members)
+            && data.diff(prev).affectedKeys().hasOnly([
+              'memberEmails',
+              'members',
+              'updatedAt'
+            ])
+          )
+        );
+    }
+
+    function isValidSharedMinutes(data, minutesId) {
+      return data.keys().hasOnly([
+          'id',
+          'fileName',
+          'title',
+          'organizationName',
+          'meetingDate',
+          'lastExportedAt',
+          'status',
+          'groupId',
+          'groupName',
+          'creatorUid',
+          'creatorEmail',
+          'creatorName',
+          'chairpersonEmail',
+          'chairpersonName',
+          'participantEmails',
+          'participants',
+          'minutesData',
+          'templateConfig',
+          'createdAtLabel',
+          'createdAt',
+          'updatedAt',
+          'closedAt',
+          'closedAtLabel',
+          'closedByUid',
+          'closedByEmail',
+          'closedByName'
+        ])
+        && data.id == minutesId
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.title is string && data.title.size() <= 300
+        && data.organizationName is string && data.organizationName.size() <= 200
+        && data.meetingDate is string && data.meetingDate.size() <= 60
+        && data.lastExportedAt is string && data.lastExportedAt.size() <= 60
+        && (data.groupId == '' || isValidId(data.groupId))
+        && data.groupName is string && data.groupName.size() <= 150
+        && data.creatorUid is string && data.creatorUid.size() <= 128
+        && data.creatorEmail is string && data.creatorEmail.size() <= 254
+        && data.creatorName is string && data.creatorName.size() <= 120
+        && data.chairpersonEmail is string && data.chairpersonEmail.size() >= 3 && data.chairpersonEmail.size() <= 254
+        && data.chairpersonName is string && data.chairpersonName.size() <= 120
+        && data.participantEmails is list
+        && data.participantEmails.size() >= 1
+        && data.participantEmails.size() <= 60
+        && data.participantEmails[0] is string
+        && data.participants is list
+        && data.participants.size() >= 1
+        && data.participants.size() <= 60
+        && data.participants[0] is map
+        && isValidMinutesData(data.minutesData)
+        && isValidTemplateConfig(data.templateConfig)
+        && data.createdAtLabel is string && data.createdAtLabel.size() <= 60
+        && (data.createdAt is timestamp || data.createdAt == request.time)
+        && (data.updatedAt is timestamp || data.updatedAt == request.time)
+        && (
+          (
+            data.status == 'open'
+            && data.closedAt == null
+            && data.closedAtLabel == ''
+            && data.closedByUid == ''
+            && data.closedByEmail == ''
+            && data.closedByName == ''
+          )
+          ||
+          (
+            data.status == 'closed'
+            && (data.closedAt is timestamp || data.closedAt == request.time)
+            && data.closedAtLabel is string && data.closedAtLabel.size() <= 60
+            && data.closedByUid is string && data.closedByUid.size() <= 128
+            && data.closedByEmail is string && data.closedByEmail.size() <= 254
+            && data.closedByName is string && data.closedByName.size() <= 120
+          )
+        );
+    }
+
+    function canReadSharedMinutes(data, uid, email) {
+      return data.creatorUid == uid
+        || data.chairpersonEmail == email
+        || email in data.participantEmails;
+    }
+
+    function canCreateSharedMinutes(data, minutesId, uid, email) {
+      return isValidSharedMinutes(data, minutesId)
+        && data.creatorUid == uid
+        && data.creatorEmail == email
+        && email in data.participantEmails
+        && data.chairpersonEmail in data.participantEmails
+        && data.status == 'open'
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isGroupOwnerOrChair(groupData, uid, email) {
+      return groupData.ownerId == uid
+        || (
+          groupData.defaultChairpersonEmail != ''
+          && groupData.defaultChairpersonEmail == email
+        );
+    }
+
+    function canUpdateSharedMinutes(data, prev, minutesId, uid, email) {
+      return prev.status == 'open'
+        && isValidSharedMinutes(data, minutesId)
+        && data.updatedAt == request.time
+        && (
+          // Action 1: Edit open minutes by creator (secretary) or chairperson
+          (
+            (uid == prev.creatorUid || email == prev.chairpersonEmail)
+            && data.status == 'open'
+            && data.creatorEmail in data.participantEmails
+            && data.chairpersonEmail in data.participantEmails
+            && data.diff(prev).affectedKeys().hasOnly([
+              'fileName',
+              'title',
+              'organizationName',
+              'meetingDate',
+              'lastExportedAt',
+              'groupId',
+              'groupName',
+              'chairpersonEmail',
+              'chairpersonName',
+              'participantEmails',
+              'participants',
+              'minutesData',
+              'templateConfig',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Finalize and close minutes (ONLY chairperson)
+          (
+            email == prev.chairpersonEmail
+            && data.status == 'closed'
+            && data.closedAt == request.time
+            && data.closedByUid == uid
+            && data.closedByEmail == email
+            && data.diff(prev).affectedKeys().hasOnly([
+              'status',
+              'closedAt',
+              'closedAtLabel',
+              'closedByUid',
+              'closedByEmail',
+              'closedByName',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 3: Sync updated group members into open minutes belonging to that group (owner or group chair)
+          (
+            prev.groupId != ''
+            && data.status == 'open'
+            && data.creatorEmail in data.participantEmails
+            && data.chairpersonEmail in data.participantEmails
+            && exists(/databases/$(database)/documents/groups/$(prev.groupId))
+            && isGroupOwnerOrChair(get(/databases/$(database)/documents/groups/$(prev.groupId)).data, uid, email)
+            && data.diff(prev).affectedKeys().hasOnly([
+              'participantEmails',
+              'participants',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 4: Leaving member removes only themselves from open group minutes
+          (
+            prev.groupId != ''
+            && data.status == 'open'
+            && email in prev.participantEmails
+            && email != prev.creatorEmail
+            && email != prev.chairpersonEmail
+            && !(email in data.participantEmails)
+            && data.participantEmails.size() == prev.participantEmails.size() - 1
+            && prev.participantEmails.hasAll(data.participantEmails)
+            && data.participants.size() == prev.participants.size() - 1
+            && prev.participants.hasAll(data.participants)
+            && data.diff(prev).affectedKeys().hasOnly([
+              'participantEmails',
+              'participants',
+              'updatedAt'
+            ])
+          )
+        );
+    }
+
+    function isValidMinutesComment(data, minutesId, commentId) {
+      return data.keys().hasOnly([
+          'id',
+          'minutesId',
+          'sectionKey',
+          'authorUid',
+          'authorEmail',
+          'authorName',
+          'text',
+          'participantEmails',
+          'createdAtLabel',
+          'createdAt'
+        ])
+        && data.id == commentId
+        && data.minutesId == minutesId
+        && data.sectionKey in ['agenda', 'summary', 'resolutions', 'decisions']
+        && isValidId(data.authorUid)
+        && data.authorEmail is string && data.authorEmail.size() >= 3 && data.authorEmail.size() <= 254
+        && data.authorName is string && data.authorName.size() <= 120
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000
+        && data.participantEmails is list
+        && data.participantEmails.size() >= 1
+        && data.participantEmails.size() <= 60
+        && data.participantEmails[0] is string
+        && data.createdAtLabel is string && data.createdAtLabel.size() <= 60
+        && (data.createdAt is timestamp || data.createdAt == request.time);
+    }
+
+    function canCreateMinutesComment(data, minutesId, commentId, uid, email, parentData) {
+      return isValidMinutesComment(data, minutesId, commentId)
+        && data.authorUid == uid
+        && data.authorEmail == email
+        && data.createdAt == request.time
+        && parentData.status == 'open'
+        && email in parentData.participantEmails
+        && data.participantEmails == parentData.participantEmails;
+    }
+
+    function isValidMinutesApproval(data, minutesId, approverUid) {
+      return data.keys().hasOnly([
+          'id',
+          'minutesId',
+          'uid',
+          'email',
+          'name',
+          'participantEmails',
+          'approvedAtLabel',
+          'approvedAt'
+        ])
+        && data.id == approverUid
+        && data.minutesId == minutesId
+        && data.uid == approverUid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.name is string && data.name.size() <= 120
+        && data.participantEmails is list
+        && data.participantEmails.size() >= 1
+        && data.participantEmails.size() <= 60
+        && data.participantEmails[0] is string
+        && data.approvedAtLabel is string && data.approvedAtLabel.size() <= 60
+        && (data.approvedAt is timestamp || data.approvedAt == request.time);
+    }
+
+    function canCreateMinutesApproval(data, minutesId, approverUid, uid, email, parentData) {
+      return isValidMinutesApproval(data, minutesId, approverUid)
+        && data.uid == uid
+        && data.email == email
+        && data.approvedAt == request.time
+        && parentData.status in ['open', 'closed']
+        && email in parentData.participantEmails
+        && data.participantEmails == parentData.participantEmails;
+    }
+
+    // Private User Profile (PII Isolated)
+    match /users/{userId}/private/{docId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && docId == 'profile';
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'profile'
+        && canCreateUserPrivateProfile(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'profile'
+        && canUpdateUserPrivateProfile(incoming(), existing(), userId);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && docId == 'profile';
+    }
+
+    // Legacy Personal Meeting Minutes Files
+    match /users/{userId}/minutesFiles/{fileId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(fileId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(fileId)
+        && canCreateMinutesFile(incoming(), userId, fileId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(fileId)
+        && canUpdateMinutesFile(incoming(), existing(), userId, fileId);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(fileId);
+    }
+
+    // User's Saved Letterhead & Layout Templates
+    match /users/{userId}/templates/{templateId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(templateId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(templateId)
+        && canCreateTemplateProfile(incoming(), userId, templateId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(templateId)
+        && canUpdateTemplateProfile(incoming(), existing(), userId, templateId);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(templateId);
+    }
+
+    // Collaborative Groups (Email-invited membership)
+    match /groups/{groupId} {
+      allow get: if isVerifiedUserWithEmail()
+        && isValidId(groupId)
+        && canReadGroup(resource.data, request.auth.uid, userEmail());
+      allow list: if isVerifiedUserWithEmail()
+        && userEmail() in resource.data.memberEmails;
+      allow create: if isVerifiedUserWithEmail()
+        && isValidId(groupId)
+        && canCreateGroup(incoming(), groupId, request.auth.uid, userEmail());
+      allow update: if isVerifiedUserWithEmail()
+        && isValidId(groupId)
+        && canUpdateGroup(incoming(), existing(), groupId, request.auth.uid, userEmail());
+      allow delete: if isVerifiedUserWithEmail()
+        && isValidId(groupId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // Shared Collaborative Meeting Minutes (Open / Closed + Chairperson Lock)
+    match /minutes/{minutesId} {
+      allow get: if isVerifiedUserWithEmail()
+        && isValidId(minutesId)
+        && canReadSharedMinutes(resource.data, request.auth.uid, userEmail());
+      allow list: if isVerifiedUserWithEmail()
+        && userEmail() in resource.data.participantEmails;
+      allow create: if isVerifiedUserWithEmail()
+        && isValidId(minutesId)
+        && canCreateSharedMinutes(incoming(), minutesId, request.auth.uid, userEmail());
+      allow update: if isVerifiedUserWithEmail()
+        && isValidId(minutesId)
+        && canUpdateSharedMinutes(incoming(), existing(), minutesId, request.auth.uid, userEmail());
+      allow delete: if isVerifiedUserWithEmail()
+        && isValidId(minutesId)
+        && existing().status == 'open'
+        && existing().creatorUid == request.auth.uid;
+
+      // Section-level comments (Master Gate on parent minutes)
+      match /comments/{commentId} {
+        allow get: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(commentId)
+          && userEmail() in resource.data.participantEmails;
+        allow list: if isVerifiedUserWithEmail()
+          && userEmail() in resource.data.participantEmails;
+        allow create: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(commentId)
+          && exists(/databases/$(database)/documents/minutes/$(minutesId))
+          && canCreateMinutesComment(
+            incoming(),
+            minutesId,
+            commentId,
+            request.auth.uid,
+            userEmail(),
+            get(/databases/$(database)/documents/minutes/$(minutesId)).data
+          );
+        allow update: if false;
+        allow delete: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(commentId)
+          && resource.data.authorUid == request.auth.uid
+          && exists(/databases/$(database)/documents/minutes/$(minutesId))
+          && get(/databases/$(database)/documents/minutes/$(minutesId)).data.status == 'open';
+      }
+
+      // Immutable participant approvals ("این صورت‌جلسه مورد تایید من است")
+      match /approvals/{approverUid} {
+        allow get: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(approverUid)
+          && userEmail() in resource.data.participantEmails;
+        allow list: if isVerifiedUserWithEmail()
+          && userEmail() in resource.data.participantEmails;
+        allow create: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(approverUid)
+          && approverUid == request.auth.uid
+          && exists(/databases/$(database)/documents/minutes/$(minutesId))
+          && canCreateMinutesApproval(
+            incoming(),
+            minutesId,
+            approverUid,
+            request.auth.uid,
+            userEmail(),
+            get(/databases/$(database)/documents/minutes/$(minutesId)).data
+          );
+        allow update: if false;
+        allow delete: if isVerifiedUserWithEmail()
+          && isValidId(minutesId)
+          && isValidId(approverUid)
+          && exists(/databases/$(database)/documents/minutes/$(minutesId))
+          && (
+            approverUid == request.auth.uid
+            || get(/databases/$(database)/documents/minutes/$(minutesId)).data.creatorUid == request.auth.uid
+            || get(/databases/$(database)/documents/minutes/$(minutesId)).data.chairpersonEmail == userEmail()
+          )
+          && get(/databases/$(database)/documents/minutes/$(minutesId)).data.status == 'open';
+      }
+    }
+  }
+}
