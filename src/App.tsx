@@ -615,7 +615,9 @@ export default function App() {
     const hasBorder =
       templateConfig.pageBorder === 'single' || templateConfig.pageBorder === 'double';
     const outerMargin = hasBorder ? Math.max(10, baseMargin - 4) : baseMargin;
-    const bottomMargin = Math.max(16, outerMargin + 4);
+    const bottomMargin = hasBorder
+      ? Math.max(18, outerMargin + 5)
+      : Math.max(20, baseMargin + 4);
     const safeAccent = /^#[0-9a-fA-F]{3,8}$/.test(templateConfig.accentColor.trim())
       ? templateConfig.accentColor.trim()
       : '#1E3A8A';
@@ -643,7 +645,7 @@ export default function App() {
       @page {
         size: ${templateConfig.pageSize};
         margin: ${outerMargin}mm ${outerMargin}mm ${bottomMargin}mm ${outerMargin}mm;
-        ${hasBorder ? `padding: 7mm 7mm 8mm 7mm; ${pageBorderCss}` : ''}
+        ${hasBorder ? pageBorderCss : ''}
         @bottom-center {
           content: "${footerPrefix}صفحه " counter(page, persian) " از " counter(pages, persian);
           direction: rtl;
@@ -676,6 +678,33 @@ export default function App() {
         border-color: #e2e8f0 !important;
         background-color: #ffffff !important;
       }
+      .print-page-frame {
+        width: 100%;
+        border-collapse: collapse;
+        border-spacing: 0;
+        table-layout: fixed;
+      }
+      .print-page-frame > thead {
+        display: table-header-group;
+      }
+      .print-page-frame > tfoot {
+        display: table-footer-group;
+      }
+      .print-page-frame > thead > tr > td.print-frame-top {
+        height: 7mm;
+        padding: 0;
+        border: 0;
+      }
+      .print-page-frame > tfoot > tr > td.print-frame-bottom {
+        height: 9mm;
+        padding: 0;
+        border: 0;
+      }
+      .print-page-frame > tbody > tr > td.print-frame-body {
+        padding: 0 7mm;
+        border: 0;
+        vertical-align: top;
+      }
       @media print {
         body {
           padding: 0 !important;
@@ -700,7 +729,15 @@ export default function App() {
     </style>
   </head>
   <body>
-    ${printEl.outerHTML}
+    ${
+      hasBorder
+        ? `<table class="print-page-frame">
+      <thead><tr><td class="print-frame-top"></td></tr></thead>
+      <tfoot><tr><td class="print-frame-bottom"></td></tr></tfoot>
+      <tbody><tr><td class="print-frame-body">${printEl.outerHTML}</td></tr></tbody>
+    </table>`
+        : printEl.outerHTML
+    }
     <script>
       (function() {
         var printed = false;

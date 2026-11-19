@@ -81,6 +81,20 @@ export const PDF_PAGE_DIMENSIONS_MM = {
 export interface BuildPdfHtmlOptions {
   embeddedFontCss?: string;
   extraHeadHtml?: string;
+  forClientCanvas?: boolean;
+}
+
+function renderMultilineParagraphs(rawText: string): string {
+  const lines = toPersianDigitsPdf(rawText).split(/\r?\n/);
+  return lines
+    .map((line) => {
+      const trimmedEnd = line.replace(/\s+$/, '');
+      if (!trimmedEnd.trim()) {
+        return '<div class="summary-gap" aria-hidden="true"></div>';
+      }
+      return `<p class="summary-line">${escapeHtml(trimmedEnd)}</p>`;
+    })
+    .join('');
 }
 
 export function buildPdfDocumentHtml(
@@ -97,8 +111,11 @@ export function buildPdfDocumentHtml(
 
   const baseMarginMm = PDF_MARGIN_MM_MAP[marginKey];
   const hasBorder = config.pageBorder === 'single' || config.pageBorder === 'double';
+  const useTableFrame = hasBorder && !options?.forClientCanvas;
   const outerMarginMm = hasBorder ? Math.max(10, baseMarginMm - 4) : baseMarginMm;
-  const bottomOuterMarginMm = Math.max(16, outerMarginMm + 4);
+  const bottomOuterMarginMm = hasBorder
+    ? Math.max(18, outerMarginMm + 5)
+    : Math.max(20, baseMarginMm + 4);
   const lineHeight = PDF_LINE_HEIGHT_MAP[lineKey];
   const fontSizePt =
     typeof config.fontSizePt === 'number' && config.fontSizePt >= 8 && config.fontSizePt <= 18
@@ -382,7 +399,7 @@ export function buildPdfDocumentHtml(
         return `
           <section class="sec-block">
             ${renderSectionHeading('شرح مذاکرات و گزارش مباحث')}
-            <div class="summary-text">${escapeHtml(toPersianDigitsPdf(data.summary))}</div>
+            <div class="summary-text">${renderMultilineParagraphs(data.summary)}</div>
           </section>
         `;
       }
@@ -455,7 +472,7 @@ export function buildPdfDocumentHtml(
         return `
           <section class="sec-block avoid-break">
             ${renderSectionHeading('جلسه بعدی و توضیحات تکمیلی')}
-            <div class="summary-text">${escapeHtml(toPersianDigitsPdf(data.nextMeeting))}</div>
+            <div class="summary-text">${renderMultilineParagraphs(data.nextMeeting)}</div>
           </section>
         `;
       }
@@ -578,7 +595,7 @@ export function buildPdfDocumentHtml(
       @page {
         size: ${pageSize};
         margin: ${outerMarginMm}mm ${outerMarginMm}mm ${bottomOuterMarginMm}mm ${outerMarginMm}mm;
-        ${hasBorder ? `padding: 7mm 7mm 8mm 7mm;\n        ${pageBorderCss}` : ''}
+        ${useTableFrame ? pageBorderCss : ''}
         @bottom-center {
           content: "${escapedFooterPrefix}صفحه " counter(page, persian) " از " counter(pages, persian);
           direction: rtl;
@@ -604,6 +621,39 @@ export function buildPdfDocumentHtml(
         font-variant-numeric: tabular-nums;
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
+      }
+
+      .pdf-page-frame {
+        width: 100%;
+        border-collapse: collapse;
+        border-spacing: 0;
+        table-layout: fixed;
+      }
+
+      .pdf-page-frame > thead {
+        display: table-header-group;
+      }
+
+      .pdf-page-frame > tfoot {
+        display: table-footer-group;
+      }
+
+      .pdf-page-frame > thead > tr > td.pdf-frame-top {
+        height: 7mm;
+        padding: 0;
+        border: 0;
+      }
+
+      .pdf-page-frame > tfoot > tr > td.pdf-frame-bottom {
+        height: 9mm;
+        padding: 0;
+        border: 0;
+      }
+
+      .pdf-page-frame > tbody > tr > td.pdf-frame-body {
+        padding: 0 7mm;
+        border: 0;
+        vertical-align: top;
       }
 
       .doc-shell {
@@ -822,7 +872,18 @@ export function buildPdfDocumentHtml(
       .summary-text {
         text-align: right;
         color: #1e293b;
-        white-space: pre-line;
+      }
+
+      .summary-line {
+        margin: 0 0 4px 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        orphans: 2;
+        widows: 2;
+      }
+
+      .summary-gap {
+        height: 8px;
       }
 
       .sig-grid {
@@ -882,7 +943,28 @@ export function buildPdfDocumentHtml(
     </style>
   </head>
   <body>
-    <article class="doc-shell">
+    ${
+      useTableFrame
+        ? `<table class="pdf-page-frame">
+      <thead><tr><td class="pdf-frame-top"></td></tr></thead>
+      <tfoot><tr><td class="pdf-frame-bottom"></td></tr></tfoot>
+      <tbody>
+        <tr>
+          <td class="pdf-frame-body">
+            <article class="doc-shell">
+              <div class="doc-main">
+                ${headerHtml}
+                <h1 class="doc-title" style="font-size:${baseFontPx + 5}px;">
+                  ${escapeHtml(toPersianDigitsPdf(data.title)) || 'عنوان صورت‌جلسه'}
+                </h1>
+                ${sectionsHtml}
+              </div>
+            </article>
+          </td>
+        </tr>
+      </tbody>
+    </table>`
+        : `<article class="doc-shell">
       <div class="doc-main">
         ${headerHtml}
         <h1 class="doc-title" style="font-size:${baseFontPx + 5}px;">
@@ -890,7 +972,8 @@ export function buildPdfDocumentHtml(
         </h1>
         ${sectionsHtml}
       </div>
-    </article>
+    </article>`
+    }
   </body>
 </html>`;
 }

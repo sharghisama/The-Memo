@@ -64,10 +64,84 @@ function renderFooterStripDataUrl(
   return canvas.toDataURL('image/png');
 }
 
+interface NoCutBand {
+  top: number;
+  bottom: number;
+}
+
+function collectNoCutBands(
+  iframeDoc: Document,
+  shellEl: HTMLElement,
+  shellTop: number
+): NoCutBand[] {
+  const bands: NoCutBand[] = [];
+
+  // 1) Indivisible structural elements (tables rows, signature cards, headers, avoid-break blocks)
+  const blockSelectors = [
+    '.avoid-break',
+    '.doc-header',
+    '.doc-title',
+    '.doc-table tr',
+    '.sig-card',
+    '.sig-summary-bar',
+    '.inline-row',
+    '.meta-cell',
+  ].join(', ');
+
+  Array.from(shellEl.querySelectorAll(blockSelectors)).forEach((el) => {
+    const r = el.getBoundingClientRect();
+    if (r.height > 1 && r.height < 420) {
+      bands.push({
+        top: Math.max(0, r.top - shellTop - 2),
+        bottom: Math.max(0, r.bottom - shellTop + 4),
+      });
+    }
+  });
+
+  // 2) Keep section headings glued to the first ~48px of content below them
+  Array.from(shellEl.querySelectorAll('.section-heading')).forEach((el) => {
+    const r = el.getBoundingClientRect();
+    if (r.height > 1) {
+      bands.push({
+        top: Math.max(0, r.top - shellTop - 2),
+        bottom: Math.max(0, r.bottom - shellTop + 52),
+      });
+    }
+  });
+
+  // 3) Every individual rendered visual line of text (prevents slicing Persian lines or descenders)
+  const walker = iframeDoc.createTreeWalker(shellEl, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    if (node.nodeValue && node.nodeValue.trim().length > 0) {
+      try {
+        const range = iframeDoc.createRange();
+        range.selectNodeContents(node);
+        const rects = range.getClientRects();
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (r.height > 1 && r.width > 1) {
+            // Extra +4px bottom buffer protects Persian descenders (ی، ق، ن، چ، ص)
+            bands.push({
+              top: Math.max(0, r.top - shellTop - 2),
+              bottom: Math.max(0, r.bottom - shellTop + 4),
+            });
+          }
+        }
+      } catch {
+        // Ignore nodes that cannot form a range
+      }
+    }
+    node = walker.nextNode();
+  }
+
+  return bands;
+}
+
 function computeSmartPageSlices(
   totalCssHeight: number,
   maxSliceCssHeight: number,
-  blockBounds: Array<{ top: number; bottom: number }>
+  noCutBands: NoCutBand[]
 ): Array<{ startY: number; endY: number }> {
   if (totalCssHeight <= maxSliceCssHeight) {
     return [{ startY: 0, endY: totalCssHeight }];
@@ -84,16 +158,25 @@ function computeSmartPageSlices(
     }
 
     let chosenEnd = rawEnd;
-    const minAcceptableEnd = cursorY + maxSliceCssHeight * 0.42;
+    const minAcceptableEnd = cursorY + maxSliceCssHeight * 0.38;
 
-    // Avoid slicing across indivisible blocks (signature cards, table rows, section headings)
-    for (const block of blockBounds) {
-      if (block.top > minAcceptableEnd && block.top < chosenEnd && block.bottom > rawEnd) {
-        chosenEnd = Math.max(minAcceptableEnd, block.top - 4);
+    // Iteratively push cut line upward until no text line or indivisible block straddles chosenEnd
+    let adjusted = true;
+    let safetyCounter = 0;
+    while (adjusted && safetyCounter < 40) {
+      adjusted = false;
+      safetyCounter++;
+      for (const band of noCutBands) {
+        if (band.top < chosenEnd && band.bottom > chosenEnd) {
+          if (band.top >= minAcceptableEnd) {
+            chosenEnd = Math.floor(band.top);
+            adjusted = true;
+          }
+        }
       }
     }
 
-    if (chosenEnd <= cursorY + 20) {
+    if (chosenEnd <= cursorY + 24) {
       chosenEnd = rawEnd;
     }
 
@@ -119,15 +202,24 @@ async function generateMinutesPdfClientSide(
   const marginKey = config.margins in PDF_MARGIN_MM_MAP ? config.margins : 'normal';
   const baseMarginMm = PDF_MARGIN_MM_MAP[marginKey];
   const hasBorder = config.pageBorder === 'single' || config.pageBorder === 'double';
-  const outerMarginMm = hasBorder ? Math.max(10, baseMarginMm - 4) : baseMarginMm;
-  const innerPadMm = hasBorder ? 7 : 0;
-  const contentMarginXMm = outerMarginMm + innerPadMm;
-  const contentTopMm = outerMarginMm + innerPadMm;
-  const footerReserveMm = 12;
-  const contentBottomMm = Math.max(16, outerMarginMm + 4) + innerPadMm + footerReserveMm;
 
+  // Unified page geometry: guarantees generous breathing room above bottom border & footer
+  const outerMarginMm = hasBorder ? Math.max(10, baseMarginMm - 4) : baseMarginMm;
+  const borderBottomMarginMm = hasBorder
+    ? Math.max(18, outerMarginMm + 5)
+    : Math.max(20, baseMarginMm + 4);
+  const borderTopMm = outerMarginMm;
+  const borderBottomEdgeMm = pageDim.height - borderBottomMarginMm;
+
+  const innerPadXMm = hasBorder ? 7 : 0;
+  const innerPadTopMm = hasBorder ? 7 : 0;
+  const innerPadBottomMm = hasBorder ? 9 : 0;
+
+  const contentMarginXMm = outerMarginMm + innerPadXMm;
+  const contentTopMm = borderTopMm + innerPadTopMm;
+  const contentBottomEdgeMm = borderBottomEdgeMm - innerPadBottomMm;
   const contentWidthMm = pageDim.width - contentMarginXMm * 2;
-  const contentHeightMm = pageDim.height - contentTopMm - contentBottomMm;
+  const contentHeightMm = contentBottomEdgeMm - contentTopMm;
   const contentWidthPx = Math.round(contentWidthMm * PX_PER_MM);
 
   const fontLinks = `
@@ -138,6 +230,7 @@ async function generateMinutesPdfClientSide(
 
   const html = buildPdfDocumentHtml(data, config, approvals, {
     extraHeadHtml: fontLinks,
+    forClientCanvas: true,
   });
 
   const iframe = document.createElement('iframe');
@@ -198,29 +291,16 @@ async function generateMinutesPdfClientSide(
       throw new Error('ساختار سند برای خروجی PDF یافت نشد.');
     }
 
-    const totalCssHeight = Math.ceil(shellEl.scrollHeight);
-    iframe.style.height = `${Math.max(1200, totalCssHeight + 40)}px`;
+    // Add bottom padding on shellEl so final line descenders are never clipped on fullCanvas
+    shellEl.style.paddingBottom = '16px';
 
+    const initialHeight = Math.ceil(shellEl.scrollHeight);
+    iframe.style.height = `${Math.max(1200, initialHeight + 60)}px`;
+
+    // Re-measure after iframe resize so bounding rects are exact
     const shellRect = shellEl.getBoundingClientRect();
-    const breakSelectors = [
-      '.avoid-break',
-      '.doc-header',
-      '.section-heading',
-      '.doc-table tr',
-      '.sig-card',
-      '.sig-summary-bar',
-      '.num-item',
-    ].join(', ');
-
-    const blockBounds = Array.from(shellEl.querySelectorAll(breakSelectors))
-      .map((el) => {
-        const r = el.getBoundingClientRect();
-        return {
-          top: Math.max(0, r.top - shellRect.top),
-          bottom: Math.max(0, r.bottom - shellRect.top),
-        };
-      })
-      .filter((b) => b.bottom > b.top);
+    const totalCssHeight = Math.ceil(Math.max(shellEl.scrollHeight, shellRect.height));
+    const noCutBands = collectNoCutBands(iframeDoc, shellEl, shellRect.top);
 
     const renderScale = 2;
     const fullCanvas = await html2canvas(shellEl, {
@@ -230,13 +310,15 @@ async function generateMinutesPdfClientSide(
       width: contentWidthPx,
       height: totalCssHeight,
       windowWidth: contentWidthPx,
-      windowHeight: totalCssHeight + 40,
+      windowHeight: totalCssHeight + 60,
       logging: false,
     });
 
+    // Use actual pixel-to-CSS ratios to eliminate cumulative multi-page vertical drift
+    const actualScaleY = fullCanvas.height / totalCssHeight;
     const cssToMm = contentWidthMm / contentWidthPx;
     const maxSliceCssHeight = Math.floor(contentHeightMm / cssToMm);
-    const slices = computeSmartPageSlices(totalCssHeight, maxSliceCssHeight, blockBounds);
+    const slices = computeSmartPageSlices(totalCssHeight, maxSliceCssHeight, noCutBands);
 
     const pdfFormat =
       pageSizeKey === 'A5' ? 'a5' : pageSizeKey === 'Letter' ? 'letter' : 'a4';
@@ -265,8 +347,9 @@ async function generateMinutesPdfClientSide(
         pdf.addPage(pdfFormat, 'portrait');
       }
 
-      const srcY = Math.round(slice.startY * renderScale);
-      const srcH = Math.max(1, Math.round((slice.endY - slice.startY) * renderScale));
+      const srcY = Math.max(0, Math.round(slice.startY * actualScaleY));
+      const rawSrcEnd = Math.min(fullCanvas.height, Math.round(slice.endY * actualScaleY));
+      const srcH = Math.max(1, rawSrcEnd - srcY);
 
       const pageCanvas = document.createElement('canvas');
       pageCanvas.width = fullCanvas.width;
@@ -286,7 +369,7 @@ async function generateMinutesPdfClientSide(
           fullCanvas.width,
           srcH
         );
-        const sliceHeightMm = (slice.endY - slice.startY) * cssToMm;
+        const sliceHeightMm = Math.min(contentHeightMm, (srcH / actualScaleY) * cssToMm);
         const imgData = pageCanvas.toDataURL('image/jpeg', 0.96);
         pdf.addImage(imgData, 'JPEG', contentMarginXMm, contentTopMm, contentWidthMm, sliceHeightMm);
       }
@@ -294,9 +377,9 @@ async function generateMinutesPdfClientSide(
       // Draw optional page border matching TemplateConfig
       if (hasBorder) {
         const borderX = outerMarginMm;
-        const borderY = outerMarginMm;
+        const borderY = borderTopMm;
         const borderW = pageDim.width - outerMarginMm * 2;
-        const borderH = pageDim.height - outerMarginMm - Math.max(16, outerMarginMm + 4);
+        const borderH = borderBottomEdgeMm - borderTopMm;
         pdf.setDrawColor(r, g, b);
         if (config.pageBorder === 'double') {
           pdf.setLineWidth(0.5);
@@ -309,7 +392,7 @@ async function generateMinutesPdfClientSide(
         }
       }
 
-      // Render Persian RTL page number + footer text strip
+      // Render Persian RTL page number + footer text cleanly below the bottom border
       const footerLabel = `${footerPrefix}صفحه ${toPersianDigitsPdf(pageIndex + 1)} از ${toPersianDigitsPdf(totalPages)}`;
       const footerDataUrl = renderFooterStripDataUrl(
         footerLabel,
@@ -318,7 +401,7 @@ async function generateMinutesPdfClientSide(
         fontSizePt
       );
       if (footerDataUrl) {
-        const footerY = pageDim.height - Math.max(12, outerMarginMm);
+        const footerY = Math.min(pageDim.height - 8, borderBottomEdgeMm + 3.5);
         pdf.addImage(
           footerDataUrl,
           'PNG',
