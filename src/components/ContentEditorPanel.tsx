@@ -23,6 +23,7 @@ import {
   normalizeMeetingMinutesDigits,
   toPersianDigits,
 } from '../utils/persianNumbers';
+import { readApiJson } from '../utils/apiResponse';
 
 export type SmartConvertTopicId =
   | 'metadata'
@@ -315,12 +316,12 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         }),
       });
 
-      const payload = await res.json();
-      if (!res.ok) {
-        throw new Error(payload.error || 'خطا در تبدیل صورت‌جلسه');
-      }
+      const payload = await readApiJson<{ data?: any; error?: string }>(
+        res,
+        'خطا در تبدیل صورت‌جلسه'
+      );
 
-      const p = payload.data;
+      const p = payload.data || {};
       const validStatuses: DecisionStatus[] = ['مصوب', 'در حال پیگیری', 'نیاز به بررسی'];
       const isTopicSelected = (topicId: SmartConvertTopicId) =>
         selectedSmartTarget === 'all' || selectedSmartTarget === topicId;

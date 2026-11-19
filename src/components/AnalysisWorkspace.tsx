@@ -33,6 +33,7 @@ import {
   parseActionDeadlineToJalali,
 } from '../utils/jalali';
 import { handlePersianDigitInput, toPersianDigits } from '../utils/persianNumbers';
+import { readApiJson } from '../utils/apiResponse';
 import { LoadingSpinner } from './LoadingSpinner';
 
 interface CitationItem {
@@ -1069,16 +1070,12 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
         }),
       });
 
-      const payload = (await res.json()) as {
+      const payload = await readApiJson<{
         answer?: string;
         foundInSources?: boolean;
         citations?: CitationItem[];
         error?: string;
-      };
-
-      if (!res.ok) {
-        throw new Error(payload.error || 'خطا در دریافت پاسخ تحلیل‌گر');
-      }
+      }>(res, 'خطا در دریافت پاسخ تحلیل‌گر');
 
       const modelMsg: AnalysisMessage = {
         id: `mod-${Date.now()}`,
