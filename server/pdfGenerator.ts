@@ -99,8 +99,14 @@ export async function generateMinutesPdfBuffer(
   config: TemplateConfig,
   approvals?: MinutesApproval[]
 ): Promise<Buffer> {
+  const fontLinks = `
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Naskh+Arabic:wght@400;600;700&family=Vazirmatn:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  `;
   const html = buildPdfDocumentHtml(data, config, approvals, {
     embeddedFontCss: getEmbeddedFontCss(),
+    extraHeadHtml: fontLinks,
   });
   const browser = await getBrowser();
   const page = await browser.newPage();
@@ -111,7 +117,7 @@ export async function generateMinutesPdfBuffer(
       if (document.fonts && document.fonts.ready) {
         await Promise.race([
           document.fonts.ready,
-          new Promise((resolve) => setTimeout(resolve, 1500)),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
         ]);
       }
     });

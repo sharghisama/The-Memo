@@ -8,6 +8,7 @@ import {
   PDF_PAGE_DIMENSIONS_MM,
   buildPdfDocumentHtml,
   sanitizeAccentColor,
+  sanitizeLogoDataUrl,
   toPersianDigitsPdf,
 } from './pdfHtmlBuilder';
 
@@ -25,6 +26,95 @@ function hexToRgb(hex: string): [number, number, number] {
   const num = parseInt(full, 16);
   if (Number.isNaN(num)) return [30, 58, 138];
   return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+async function rasterizeLogoForPdf(
+  rawDataUrl: string | null | undefined,
+  targetHeightPx: number,
+  maxWidthPx: number
+): Promise<{ dataUrl: string; widthPx: number; heightPx: number } | null> {
+  const validUrl = sanitizeLogoDataUrl(rawDataUrl);
+  if (!validUrl) return null;
+
+  let loadableUrl = validUrl;
+  if (/^data:image\/svg\+xml;utf8,/i.test(validUrl)) {
+    try {
+      const commaIdx = validUrl.indexOf(',');
+      const decodedSvg = decodeURIComponent(validUrl.slice(commaIdx + 1));
+      const encodedB64 = window.btoa(unescape(encodeURIComponent(decodedSvg)));
+      loadableUrl = `data:image/svg+xml;base64,${encodedB64}`;
+    } catch {
+      loadableUrl = validUrl;
+    }
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const fallbackSize = Math.max(24, Math.min(targetHeightPx, maxWidthPx));
+    const timer = setTimeout(() => {
+      resolve({
+        dataUrl: loadableUrl,
+        widthPx: fallbackSize,
+        heightPx: fallbackSize,
+      });
+    }, 1500);
+
+    img.onload = () => {
+      clearTimeout(timer);
+      try {
+        const naturalW = img.naturalWidth || img.width || 120;
+        const naturalH = img.naturalHeight || img.height || 120;
+        const scale = 2;
+        const safePadPx = 2;
+
+        let drawH = Math.max(24, targetHeightPx);
+        let drawW = Math.max(16, Math.round((naturalW / naturalH) * drawH));
+        if (drawW > maxWidthPx) {
+          drawW = Math.max(24, Math.floor(maxWidthPx));
+          drawH = Math.max(16, Math.round((naturalH / naturalW) * drawW));
+        }
+
+        const outW = drawW + safePadPx * 2;
+        const outH = drawH + safePadPx * 2;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = outW * scale;
+        canvas.height = outH * scale;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ dataUrl: loadableUrl, widthPx: drawW, heightPx: drawH });
+          return;
+        }
+        ctx.scale(scale, scale);
+        ctx.clearRect(0, 0, outW, outH);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, safePadPx, safePadPx, drawW, drawH);
+
+        resolve({
+          dataUrl: canvas.toDataURL('image/png'),
+          widthPx: outW,
+          heightPx: outH,
+        });
+      } catch {
+        resolve({
+          dataUrl: loadableUrl,
+          widthPx: fallbackSize,
+          heightPx: fallbackSize,
+        });
+      }
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      resolve({
+        dataUrl: loadableUrl,
+        widthPx: fallbackSize,
+        heightPx: fallbackSize,
+      });
+    };
+    img.src = loadableUrl;
+  });
 }
 
 function renderFooterStripDataUrl(
@@ -64,130 +154,423 @@ function renderFooterStripDataUrl(
   return canvas.toDataURL('image/png');
 }
 
-interface NoCutBand {
-  top: number;
-  bottom: number;
+/**
+ * Splits DOM text nodes around whitespace and ZWNJ (\u200C) so html2canvas's
+ * Range.getClientRects() always sees 1 ClientRect per token and never breaks
+ * compound Persian words (like صورت‌جلسات).
+ */
+function isolateZwnjTextNodes(root: HTMLElement, doc: Document): void {
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const textNodes: Text[] = [];
+  let current = walker.nextNode();
+  while (current) {
+    if (current.nodeValue && current.nodeValue.length > 1) {
+      textNodes.push(current as Text);
+    }
+    current = walker.nextNode();
+  }
+
+  for (const node of textNodes) {
+    const text = node.nodeValue || '';
+    const tokens = text.match(/(\s+|\u200c+|[^\s\u200c]+)/g);
+    if (!tokens || tokens.length <= 1) continue;
+    const parent = node.parentNode;
+    if (!parent) continue;
+    const frag = doc.createDocumentFragment();
+    for (const tok of tokens) {
+      frag.appendChild(doc.createTextNode(tok));
+    }
+    parent.replaceChild(frag, node);
+  }
 }
 
-function collectNoCutBands(
-  iframeDoc: Document,
-  shellEl: HTMLElement,
-  shellTop: number
-): NoCutBand[] {
-  const bands: NoCutBand[] = [];
+/**
+ * Paginates `.doc-main` content into discrete `.pdf-page-sheet` DOM containers,
+ * each having explicit inner top/right/bottom/left padding so text is NEVER cut
+ * at the bottom of a page.
+ */
+function paginateIntoDiscretePageSheets(
+  doc: Document,
+  sourceMainEl: HTMLElement,
+  contentWidthPx: number,
+  maxPageContentHeightPx: number,
+  innerPadTopPx: number,
+  innerPadBottomPx: number,
+  innerPadSidePx: number
+): HTMLElement[] {
+  const pagesHost = doc.createElement('div');
+  pagesHost.style.width = `${contentWidthPx}px`;
+  pagesHost.style.background = '#ffffff';
+  doc.body.appendChild(pagesHost);
 
-  // 1) Indivisible structural elements (tables rows, signature cards, headers, avoid-break blocks)
-  const blockSelectors = [
-    '.avoid-break',
-    '.doc-header',
-    '.doc-title',
-    '.doc-table tr',
-    '.sig-card',
-    '.sig-summary-bar',
-    '.inline-row',
-    '.meta-cell',
-  ].join(', ');
+  const pageSheets: HTMLElement[] = [];
 
-  Array.from(shellEl.querySelectorAll(blockSelectors)).forEach((el) => {
-    const r = el.getBoundingClientRect();
-    if (r.height > 1 && r.height < 420) {
-      bands.push({
-        top: Math.max(0, r.top - shellTop - 2),
-        bottom: Math.max(0, r.bottom - shellTop + 4),
-      });
+  const createNewPage = (): { sheet: HTMLElement; contentBox: HTMLElement } => {
+    const sheet = doc.createElement('div');
+    sheet.className = 'pdf-page-sheet';
+    sheet.style.width = `${contentWidthPx}px`;
+    sheet.style.minHeight = `${maxPageContentHeightPx + innerPadTopPx + innerPadBottomPx}px`;
+    sheet.style.paddingTop = `${innerPadTopPx}px`;
+    sheet.style.paddingBottom = `${innerPadBottomPx}px`;
+    sheet.style.paddingLeft = `${innerPadSidePx}px`;
+    sheet.style.paddingRight = `${innerPadSidePx}px`;
+    sheet.style.background = '#ffffff';
+    sheet.style.boxSizing = 'border-box';
+    sheet.style.overflow = 'hidden';
+
+    const contentBox = doc.createElement('div');
+    contentBox.className = 'pdf-page-content';
+    contentBox.style.display = 'block';
+    contentBox.style.width = '100%';
+    sheet.appendChild(contentBox);
+
+    pagesHost.appendChild(sheet);
+    pageSheets.push(sheet);
+    return { sheet, contentBox };
+  };
+
+  let currentPage = createNewPage();
+
+  const fitsInCurrentPage = (): boolean => {
+    return currentPage.contentBox.scrollHeight <= maxPageContentHeightPx;
+  };
+
+  const appendOrMoveToNextPage = (node: HTMLElement): void => {
+    currentPage.contentBox.appendChild(node);
+    if (!fitsInCurrentPage() && currentPage.contentBox.children.length > 1) {
+      currentPage.contentBox.removeChild(node);
+      currentPage = createNewPage();
+      currentPage.contentBox.appendChild(node);
     }
-  });
+  };
 
-  // 2) Keep section headings glued to the first ~48px of content below them
-  Array.from(shellEl.querySelectorAll('.section-heading')).forEach((el) => {
-    const r = el.getBoundingClientRect();
-    if (r.height > 1) {
-      bands.push({
-        top: Math.max(0, r.top - shellTop - 2),
-        bottom: Math.max(0, r.bottom - shellTop + 52),
-      });
+  const splitAndAppendParagraph = (
+    pEl: HTMLElement,
+    targetContainerProvider: () => HTMLElement,
+    onNewPageNeeded: () => HTMLElement
+  ): void => {
+    const fullText = pEl.textContent || '';
+    const words = fullText.split(/\s+/).filter(Boolean);
+    if (words.length <= 1) {
+      let container = targetContainerProvider();
+      container.appendChild(pEl);
+      if (!fitsInCurrentPage() && currentPage.contentBox.children.length > 1) {
+        container.removeChild(pEl);
+        container = onNewPageNeeded();
+        container.appendChild(pEl);
+      }
+      return;
     }
-  });
 
-  // 3) Every individual rendered visual line of text (prevents slicing Persian lines or descenders)
-  const walker = iframeDoc.createTreeWalker(shellEl, NodeFilter.SHOW_TEXT);
-  let node = walker.nextNode();
-  while (node) {
-    if (node.nodeValue && node.nodeValue.trim().length > 0) {
-      try {
-        const range = iframeDoc.createRange();
-        range.selectNodeContents(node);
-        const rects = range.getClientRects();
-        for (let i = 0; i < rects.length; i++) {
-          const r = rects[i];
-          if (r.height > 1 && r.width > 1) {
-            // Extra +4px bottom buffer protects Persian descenders (ی، ق، ن، چ، ص)
-            bands.push({
-              top: Math.max(0, r.top - shellTop - 2),
-              bottom: Math.max(0, r.bottom - shellTop + 4),
-            });
-          }
+    let remainingWords = words;
+    while (remainingWords.length > 0) {
+      let container = targetContainerProvider();
+      const testP = pEl.cloneNode(false) as HTMLElement;
+      testP.textContent = remainingWords.join(' ');
+      container.appendChild(testP);
+
+      if (fitsInCurrentPage()) {
+        break;
+      }
+
+      // Binary search maximum words that fit on the current page
+      let low = 1;
+      let high = remainingWords.length - 1;
+      let bestFit = 0;
+
+      while (low <= high) {
+        const mid = Math.floor((low + high) / 2);
+        testP.textContent = remainingWords.slice(0, mid).join(' ');
+        if (fitsInCurrentPage()) {
+          bestFit = mid;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
         }
-      } catch {
-        // Ignore nodes that cannot form a range
+      }
+
+      if (bestFit > 0) {
+        testP.textContent = remainingWords.slice(0, bestFit).join(' ');
+        remainingWords = remainingWords.slice(bestFit);
+        onNewPageNeeded();
+      } else {
+        container.removeChild(testP);
+        if (
+          currentPage.contentBox.children.length === 0 ||
+          (currentPage.contentBox.children.length === 1 && container.children.length === 0)
+        ) {
+          // Force at least this paragraph if page is already completely empty
+          const forcedContainer = targetContainerProvider();
+          forcedContainer.appendChild(testP);
+          break;
+        }
+        onNewPageNeeded();
       }
     }
-    node = walker.nextNode();
-  }
+  };
 
-  return bands;
-}
+  const topChildren = Array.from(sourceMainEl.children) as HTMLElement[];
 
-function computeSmartPageSlices(
-  totalCssHeight: number,
-  maxSliceCssHeight: number,
-  noCutBands: NoCutBand[]
-): Array<{ startY: number; endY: number }> {
-  if (totalCssHeight <= maxSliceCssHeight) {
-    return [{ startY: 0, endY: totalCssHeight }];
-  }
+  for (const child of topChildren) {
+    // Header, Title, Metadata, Attendees, NextMeeting: atomic blocks
+    const sectionType = child.getAttribute('data-pdf-section');
 
-  const slices: Array<{ startY: number; endY: number }> = [];
-  let cursorY = 0;
-
-  while (cursorY < totalCssHeight - 1) {
-    const rawEnd = Math.min(totalCssHeight, cursorY + maxSliceCssHeight);
-    if (rawEnd >= totalCssHeight - 1) {
-      slices.push({ startY: cursorY, endY: totalCssHeight });
-      break;
+    if (
+      child.tagName === 'HEADER' ||
+      child.tagName === 'H1' ||
+      sectionType === 'metadata' ||
+      sectionType === 'attendees'
+    ) {
+      appendOrMoveToNextPage(child.cloneNode(true) as HTMLElement);
+      continue;
     }
 
-    let chosenEnd = rawEnd;
-    const minAcceptableEnd = cursorY + maxSliceCssHeight * 0.38;
+    if (sectionType === 'agenda' || sectionType === 'resolutions') {
+      const heading = child.querySelector('.section-heading');
+      const listItems = Array.from(child.querySelectorAll('.num-item')) as HTMLElement[];
 
-    // Iteratively push cut line upward until no text line or indivisible block straddles chosenEnd
-    let adjusted = true;
-    let safetyCounter = 0;
-    while (adjusted && safetyCounter < 40) {
-      adjusted = false;
-      safetyCounter++;
-      for (const band of noCutBands) {
-        if (band.top < chosenEnd && band.bottom > chosenEnd) {
-          if (band.top >= minAcceptableEnd) {
-            chosenEnd = Math.floor(band.top);
-            adjusted = true;
+      let secWrap = doc.createElement('section');
+      secWrap.className = 'sec-block';
+      if (heading) {
+        secWrap.appendChild(heading.cloneNode(true));
+      }
+      let ol = doc.createElement('ol');
+      ol.className = 'num-list';
+      secWrap.appendChild(ol);
+      currentPage.contentBox.appendChild(secWrap);
+
+      for (let i = 0; i < listItems.length; i++) {
+        const itemClone = listItems[i].cloneNode(true) as HTMLElement;
+        ol.appendChild(itemClone);
+
+        if (!fitsInCurrentPage()) {
+          ol.removeChild(itemClone);
+          if (i === 0 && currentPage.contentBox.children.length > 1) {
+            // Move heading + first item together to the next page
+            currentPage.contentBox.removeChild(secWrap);
+            currentPage = createNewPage();
+            currentPage.contentBox.appendChild(secWrap);
+            ol.appendChild(itemClone);
+          } else if (i > 0) {
+            currentPage = createNewPage();
+            secWrap = doc.createElement('section');
+            secWrap.className = 'sec-block';
+            ol = doc.createElement('ol');
+            ol.className = 'num-list';
+            secWrap.appendChild(ol);
+            currentPage.contentBox.appendChild(secWrap);
+            ol.appendChild(itemClone);
+          } else {
+            ol.appendChild(itemClone);
           }
         }
       }
+      continue;
     }
 
-    if (chosenEnd <= cursorY + 24) {
-      chosenEnd = rawEnd;
+    if (sectionType === 'summary' || sectionType === 'nextMeeting') {
+      const heading = child.querySelector('.section-heading');
+      const summaryBox = child.querySelector('.summary-text');
+      const paragraphs = summaryBox
+        ? (Array.from(summaryBox.children) as HTMLElement[])
+        : [];
+
+      let secWrap = doc.createElement('section');
+      secWrap.className = 'sec-block';
+      if (heading) {
+        secWrap.appendChild(heading.cloneNode(true));
+      }
+      let textWrap = doc.createElement('div');
+      textWrap.className = 'summary-text';
+      secWrap.appendChild(textWrap);
+      currentPage.contentBox.appendChild(secWrap);
+
+      if (!fitsInCurrentPage() && currentPage.contentBox.children.length > 1) {
+        currentPage.contentBox.removeChild(secWrap);
+        currentPage = createNewPage();
+        currentPage.contentBox.appendChild(secWrap);
+      }
+
+      for (let i = 0; i < paragraphs.length; i++) {
+        const pClone = paragraphs[i].cloneNode(true) as HTMLElement;
+        if (pClone.classList.contains('summary-gap')) {
+          textWrap.appendChild(pClone);
+          if (!fitsInCurrentPage()) {
+            textWrap.removeChild(pClone);
+          }
+          continue;
+        }
+
+        splitAndAppendParagraph(
+          pClone,
+          () => textWrap,
+          () => {
+            // If heading had no text lines on previous page, move heading too
+            if (textWrap.children.length === 0 && currentPage.contentBox.children.length > 1) {
+              currentPage.contentBox.removeChild(secWrap);
+              currentPage = createNewPage();
+              currentPage.contentBox.appendChild(secWrap);
+              return textWrap;
+            }
+            currentPage = createNewPage();
+            secWrap = doc.createElement('section');
+            secWrap.className = 'sec-block';
+            textWrap = doc.createElement('div');
+            textWrap.className = 'summary-text';
+            secWrap.appendChild(textWrap);
+            currentPage.contentBox.appendChild(secWrap);
+            return textWrap;
+          }
+        );
+      }
+      continue;
     }
 
-    slices.push({ startY: cursorY, endY: chosenEnd });
-    cursorY = chosenEnd;
+    if (sectionType === 'decisions') {
+      const heading = child.querySelector('.section-heading');
+      const table = child.querySelector('.doc-table') as HTMLTableElement | null;
+      const thead = table?.querySelector('thead');
+      const rows = table
+        ? (Array.from(table.querySelectorAll('tbody tr')) as HTMLElement[])
+        : [];
+
+      let secWrap = doc.createElement('section');
+      secWrap.className = 'sec-block';
+      if (heading) {
+        secWrap.appendChild(heading.cloneNode(true));
+      }
+      let currentTable = doc.createElement('table');
+      currentTable.className = 'doc-table';
+      if (table?.getAttribute('style')) {
+        currentTable.setAttribute('style', table.getAttribute('style') || '');
+      }
+      if (thead) {
+        currentTable.appendChild(thead.cloneNode(true));
+      }
+      let currentTbody = doc.createElement('tbody');
+      currentTable.appendChild(currentTbody);
+      secWrap.appendChild(currentTable);
+      currentPage.contentBox.appendChild(secWrap);
+
+      for (let i = 0; i < rows.length; i++) {
+        const rowClone = rows[i].cloneNode(true) as HTMLElement;
+        currentTbody.appendChild(rowClone);
+
+        if (!fitsInCurrentPage()) {
+          currentTbody.removeChild(rowClone);
+          if (i === 0 && currentPage.contentBox.children.length > 1) {
+            currentPage.contentBox.removeChild(secWrap);
+            currentPage = createNewPage();
+            currentPage.contentBox.appendChild(secWrap);
+            currentTbody.appendChild(rowClone);
+          } else if (i > 0) {
+            currentPage = createNewPage();
+            secWrap = doc.createElement('section');
+            secWrap.className = 'sec-block';
+            currentTable = doc.createElement('table');
+            currentTable.className = 'doc-table';
+            if (table?.getAttribute('style')) {
+              currentTable.setAttribute('style', table.getAttribute('style') || '');
+            }
+            if (thead) {
+              currentTable.appendChild(thead.cloneNode(true));
+            }
+            currentTbody = doc.createElement('tbody');
+            currentTable.appendChild(currentTbody);
+            secWrap.appendChild(currentTable);
+            currentPage.contentBox.appendChild(secWrap);
+            currentTbody.appendChild(rowClone);
+          } else {
+            currentTbody.appendChild(rowClone);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (sectionType === 'signatories') {
+      const heading = child.querySelector('.section-heading');
+      const sigGrid = child.querySelector('.sig-grid') as HTMLElement | null;
+      const cards = sigGrid ? (Array.from(sigGrid.querySelectorAll('.sig-card')) as HTMLElement[]) : [];
+      const summaryBar = child.querySelector('.sig-summary-bar') as HTMLElement | null;
+      const cols =
+        configColsFromGrid(sigGrid) || 3;
+
+      let secWrap = doc.createElement('section');
+      secWrap.className = 'sec-block';
+      secWrap.style.marginTop = '8px';
+      if (heading) {
+        secWrap.appendChild(heading.cloneNode(true));
+      }
+      let currentGrid = doc.createElement('div');
+      currentGrid.className = 'sig-grid';
+      if (sigGrid?.getAttribute('style')) {
+        currentGrid.setAttribute('style', sigGrid.getAttribute('style') || '');
+      }
+      secWrap.appendChild(currentGrid);
+      currentPage.contentBox.appendChild(secWrap);
+
+      // Add signatory cards row by row (chunk of `cols`)
+      for (let i = 0; i < cards.length; i += cols) {
+        const rowCards = cards.slice(i, i + cols).map((c) => c.cloneNode(true) as HTMLElement);
+        rowCards.forEach((c) => currentGrid.appendChild(c));
+
+        if (!fitsInCurrentPage()) {
+          rowCards.forEach((c) => currentGrid.removeChild(c));
+          if (i === 0 && currentPage.contentBox.children.length > 1) {
+            currentPage.contentBox.removeChild(secWrap);
+            currentPage = createNewPage();
+            currentPage.contentBox.appendChild(secWrap);
+            rowCards.forEach((c) => currentGrid.appendChild(c));
+          } else if (i > 0) {
+            currentPage = createNewPage();
+            secWrap = doc.createElement('section');
+            secWrap.className = 'sec-block';
+            currentGrid = doc.createElement('div');
+            currentGrid.className = 'sig-grid';
+            if (sigGrid?.getAttribute('style')) {
+              currentGrid.setAttribute('style', sigGrid.getAttribute('style') || '');
+            }
+            secWrap.appendChild(currentGrid);
+            currentPage.contentBox.appendChild(secWrap);
+            rowCards.forEach((c) => currentGrid.appendChild(c));
+          } else {
+            rowCards.forEach((c) => currentGrid.appendChild(c));
+          }
+        }
+      }
+
+      if (summaryBar) {
+        const barClone = summaryBar.cloneNode(true) as HTMLElement;
+        secWrap.appendChild(barClone);
+        if (!fitsInCurrentPage() && currentPage.contentBox.children.length > 1) {
+          secWrap.removeChild(barClone);
+          currentPage = createNewPage();
+          const barSec = doc.createElement('section');
+          barSec.className = 'sec-block';
+          barSec.appendChild(barClone);
+          currentPage.contentBox.appendChild(barSec);
+        }
+      }
+      continue;
+    }
+
+    appendOrMoveToNextPage(child.cloneNode(true) as HTMLElement);
   }
 
-  return slices;
+  // Hide the original unpaginated source tree so only discrete page sheets remain
+  sourceMainEl.style.display = 'none';
+  return pageSheets;
 }
 
-async function generateMinutesPdfClientSide(
+function configColsFromGrid(gridEl: HTMLElement | null): number {
+  if (!gridEl) return 3;
+  const st = gridEl.getAttribute('style') || '';
+  const match = st.match(/repeat\((\d+)/);
+  return match ? Number(match[1]) : 3;
+}
+
+export async function generateMinutesPdfClientSide(
   data: MeetingMinutesData,
   config: TemplateConfig,
   approvals?: MinutesApproval[]
@@ -203,24 +586,44 @@ async function generateMinutesPdfClientSide(
   const baseMarginMm = PDF_MARGIN_MM_MAP[marginKey];
   const hasBorder = config.pageBorder === 'single' || config.pageBorder === 'double';
 
-  // Unified page geometry: guarantees generous breathing room above bottom border & footer
+  // Outer page margins and border box geometry
   const outerMarginMm = hasBorder ? Math.max(10, baseMarginMm - 4) : baseMarginMm;
   const borderBottomMarginMm = hasBorder
-    ? Math.max(18, outerMarginMm + 5)
-    : Math.max(20, baseMarginMm + 4);
+    ? Math.max(20, outerMarginMm + 6)
+    : Math.max(22, baseMarginMm + 5);
   const borderTopMm = outerMarginMm;
   const borderBottomEdgeMm = pageDim.height - borderBottomMarginMm;
+  const borderBoxWidthMm = pageDim.width - outerMarginMm * 2;
+  const borderBoxHeightMm = borderBottomEdgeMm - borderTopMm;
 
-  const innerPadXMm = hasBorder ? 7 : 0;
-  const innerPadTopMm = hasBorder ? 7 : 0;
-  const innerPadBottomMm = hasBorder ? 9 : 0;
+  // Inner page padding (inside the border box) so text never touches or clips at bottom/top/sides
+  const innerPadXMm = hasBorder ? 9 : 4;
+  const innerPadTopMm = hasBorder ? 9 : 5;
+  const innerPadBottomMm = hasBorder ? 13 : 10;
 
-  const contentMarginXMm = outerMarginMm + innerPadXMm;
-  const contentTopMm = borderTopMm + innerPadTopMm;
-  const contentBottomEdgeMm = borderBottomEdgeMm - innerPadBottomMm;
-  const contentWidthMm = pageDim.width - contentMarginXMm * 2;
-  const contentHeightMm = contentBottomEdgeMm - contentTopMm;
-  const contentWidthPx = Math.round(contentWidthMm * PX_PER_MM);
+  const borderBoxWidthPx = Math.round(borderBoxWidthMm * PX_PER_MM);
+  const innerPadSidePx = Math.round(innerPadXMm * PX_PER_MM);
+  const innerPadTopPx = Math.round(innerPadTopMm * PX_PER_MM);
+  const innerPadBottomPx = Math.round(innerPadBottomMm * PX_PER_MM);
+  const maxPageContentHeightPx = Math.floor(
+    (borderBoxHeightMm - innerPadTopMm - innerPadBottomMm) * PX_PER_MM
+  );
+
+  // Pre-rasterize logo to high-DPI PNG with safe transparent inset so SVG/PNG/JPEG logos render 100% intact
+  const isCenteredHeader = config.headerStyle === 'centered' || config.logoPosition === 'center';
+  const logoSizePx =
+    typeof config.logoSize === 'number' && config.logoSize >= 24 && config.logoSize <= 140
+      ? config.logoSize
+      : 54;
+  const maxLogoWidthPx = isCenteredHeader
+    ? Math.round((borderBoxWidthPx - innerPadSidePx * 2) * 0.5)
+    : Math.round((borderBoxWidthPx - innerPadSidePx * 2) * 0.28);
+
+  const resolvedLogo = await rasterizeLogoForPdf(
+    config.logoDataUrl,
+    logoSizePx,
+    maxLogoWidthPx
+  );
 
   const fontLinks = `
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -231,6 +634,7 @@ async function generateMinutesPdfClientSide(
   const html = buildPdfDocumentHtml(data, config, approvals, {
     extraHeadHtml: fontLinks,
     forClientCanvas: true,
+    resolvedLogo,
   });
 
   const iframe = document.createElement('iframe');
@@ -238,8 +642,8 @@ async function generateMinutesPdfClientSide(
   iframe.style.position = 'fixed';
   iframe.style.left = '-12000px';
   iframe.style.top = '0';
-  iframe.style.width = `${contentWidthPx}px`;
-  iframe.style.height = '1200px';
+  iframe.style.width = `${borderBoxWidthPx}px`;
+  iframe.style.height = '1400px';
   iframe.style.border = 'none';
   iframe.style.background = '#ffffff';
   document.body.appendChild(iframe);
@@ -255,7 +659,6 @@ async function generateMinutesPdfClientSide(
     iframeDoc.write(html);
     iframeDoc.close();
 
-    // Wait for fonts and embedded images (e.g. logo) to finish loading
     await new Promise<void>((resolve) => {
       const finish = () => resolve();
       if (iframeDoc.readyState === 'complete') {
@@ -286,39 +689,27 @@ async function generateMinutesPdfClientSide(
       )
     );
 
-    const shellEl = iframeDoc.querySelector('.doc-shell') as HTMLElement | null;
-    if (!shellEl) {
+    const docMainEl = iframeDoc.querySelector('.doc-main') as HTMLElement | null;
+    if (!docMainEl) {
       throw new Error('ساختار سند برای خروجی PDF یافت نشد.');
     }
 
-    // Add bottom padding on shellEl so final line descenders are never clipped on fullCanvas
-    shellEl.style.paddingBottom = '16px';
+    // Paginate into discrete page sheets with explicit inner padding
+    const pageSheets = paginateIntoDiscretePageSheets(
+      iframeDoc,
+      docMainEl,
+      borderBoxWidthPx,
+      maxPageContentHeightPx,
+      innerPadTopPx,
+      innerPadBottomPx,
+      innerPadSidePx
+    );
 
-    const initialHeight = Math.ceil(shellEl.scrollHeight);
-    iframe.style.height = `${Math.max(1200, initialHeight + 60)}px`;
+    // Isolate ZWNJ characters on all paginated sheets so html2canvas renders compound Persian words cleanly
+    pageSheets.forEach((sheet) => isolateZwnjTextNodes(sheet, iframeDoc));
 
-    // Re-measure after iframe resize so bounding rects are exact
-    const shellRect = shellEl.getBoundingClientRect();
-    const totalCssHeight = Math.ceil(Math.max(shellEl.scrollHeight, shellRect.height));
-    const noCutBands = collectNoCutBands(iframeDoc, shellEl, shellRect.top);
-
-    const renderScale = 2;
-    const fullCanvas = await html2canvas(shellEl, {
-      scale: renderScale,
-      useCORS: true,
-      backgroundColor: '#ffffff',
-      width: contentWidthPx,
-      height: totalCssHeight,
-      windowWidth: contentWidthPx,
-      windowHeight: totalCssHeight + 60,
-      logging: false,
-    });
-
-    // Use actual pixel-to-CSS ratios to eliminate cumulative multi-page vertical drift
-    const actualScaleY = fullCanvas.height / totalCssHeight;
-    const cssToMm = contentWidthMm / contentWidthPx;
-    const maxSliceCssHeight = Math.floor(contentHeightMm / cssToMm);
-    const slices = computeSmartPageSlices(totalCssHeight, maxSliceCssHeight, noCutBands);
+    const totalBodyHeight = Math.ceil(iframeDoc.body.scrollHeight);
+    iframe.style.height = `${Math.max(1400, totalBodyHeight + 100)}px`;
 
     const pdfFormat =
       pageSizeKey === 'A5' ? 'a5' : pageSizeKey === 'Letter' ? 'letter' : 'a4';
@@ -340,78 +731,85 @@ async function generateMinutesPdfClientSide(
         ? config.fontSizePt
         : 10.5;
 
-    const totalPages = slices.length;
+    const totalPages = pageSheets.length;
+    const renderScale = 2.5;
 
-    slices.forEach((slice, pageIndex) => {
+    for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
       if (pageIndex > 0) {
         pdf.addPage(pdfFormat, 'portrait');
       }
 
-      const srcY = Math.max(0, Math.round(slice.startY * actualScaleY));
-      const rawSrcEnd = Math.min(fullCanvas.height, Math.round(slice.endY * actualScaleY));
-      const srcH = Math.max(1, rawSrcEnd - srcY);
+      const sheetEl = pageSheets[pageIndex];
+      const sheetHeightPx = Math.ceil(sheetEl.getBoundingClientRect().height);
 
-      const pageCanvas = document.createElement('canvas');
-      pageCanvas.width = fullCanvas.width;
-      pageCanvas.height = srcH;
-      const pCtx = pageCanvas.getContext('2d');
-      if (pCtx) {
-        pCtx.fillStyle = '#ffffff';
-        pCtx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-        pCtx.drawImage(
-          fullCanvas,
-          0,
-          srcY,
-          fullCanvas.width,
-          srcH,
-          0,
-          0,
-          fullCanvas.width,
-          srcH
-        );
-        const sliceHeightMm = Math.min(contentHeightMm, (srcH / actualScaleY) * cssToMm);
-        const imgData = pageCanvas.toDataURL('image/jpeg', 0.96);
-        pdf.addImage(imgData, 'JPEG', contentMarginXMm, contentTopMm, contentWidthMm, sliceHeightMm);
-      }
+      const pageCanvas = await html2canvas(sheetEl, {
+        scale: renderScale,
+        useCORS: true,
+        backgroundColor: '#ffffff',
+        width: borderBoxWidthPx,
+        height: sheetHeightPx,
+        windowWidth: borderBoxWidthPx,
+        windowHeight: totalBodyHeight + 100,
+        logging: false,
+      });
 
-      // Draw optional page border matching TemplateConfig
+      const renderedHeightMm = Math.min(
+        borderBoxHeightMm,
+        (sheetHeightPx / borderBoxWidthPx) * borderBoxWidthMm
+      );
+      const imgData = pageCanvas.toDataURL('image/png');
+      pdf.addImage(
+        imgData,
+        'PNG',
+        outerMarginMm,
+        borderTopMm,
+        borderBoxWidthMm,
+        renderedHeightMm,
+        undefined,
+        'FAST'
+      );
+
+      // Draw optional page border around the padded sheet box
       if (hasBorder) {
-        const borderX = outerMarginMm;
-        const borderY = borderTopMm;
-        const borderW = pageDim.width - outerMarginMm * 2;
-        const borderH = borderBottomEdgeMm - borderTopMm;
         pdf.setDrawColor(r, g, b);
         if (config.pageBorder === 'double') {
           pdf.setLineWidth(0.5);
-          pdf.rect(borderX, borderY, borderW, borderH);
+          pdf.rect(outerMarginMm, borderTopMm, borderBoxWidthMm, borderBoxHeightMm);
           pdf.setLineWidth(0.35);
-          pdf.rect(borderX + 1.2, borderY + 1.2, borderW - 2.4, borderH - 2.4);
+          pdf.rect(
+            outerMarginMm + 1.2,
+            borderTopMm + 1.2,
+            borderBoxWidthMm - 2.4,
+            borderBoxHeightMm - 2.4
+          );
         } else {
           pdf.setLineWidth(0.45);
-          pdf.rect(borderX, borderY, borderW, borderH);
+          pdf.rect(outerMarginMm, borderTopMm, borderBoxWidthMm, borderBoxHeightMm);
         }
       }
 
-      // Render Persian RTL page number + footer text cleanly below the bottom border
-      const footerLabel = `${footerPrefix}صفحه ${toPersianDigitsPdf(pageIndex + 1)} از ${toPersianDigitsPdf(totalPages)}`;
-      const footerDataUrl = renderFooterStripDataUrl(
-        footerLabel,
-        pageDim.width - outerMarginMm * 2,
-        config.fontFamily,
-        fontSizePt
-      );
-      if (footerDataUrl) {
-        const footerY = Math.min(pageDim.height - 8, borderBottomEdgeMm + 3.5);
-        pdf.addImage(
-          footerDataUrl,
-          'PNG',
-          outerMarginMm,
-          footerY,
-          pageDim.width - outerMarginMm * 2,
-          5.8
+      // Render Persian RTL page number + footer text strip below the border
+      if (config.showPageNumber !== false) {
+        const footerLabel = `${footerPrefix}صفحه ${toPersianDigitsPdf(pageIndex + 1)} از ${toPersianDigitsPdf(totalPages)}`;
+        const footerDataUrl = renderFooterStripDataUrl(
+          footerLabel,
+          borderBoxWidthMm,
+          config.fontFamily,
+          fontSizePt
         );
+        if (footerDataUrl) {
+          const footerY = Math.min(pageDim.height - 8, borderBottomEdgeMm + 3.5);
+          pdf.addImage(
+            footerDataUrl,
+            'PNG',
+            outerMarginMm,
+            footerY,
+            borderBoxWidthMm,
+            5.8
+          );
+        }
       }
-    });
+    }
 
     return pdf.output('blob');
   } finally {
@@ -427,27 +825,26 @@ export async function exportMinutesToPdf(
   approvals?: MinutesApproval[],
   fileName?: string
 ): Promise<Blob> {
-  // 1) Try server-side Puppeteer PDF first when Node/Express backend is active
+  // Prefer server-side vector PDF generation when the Node/Puppeteer API is available
   try {
-    const res = await fetch('/api/export-pdf', {
+    const response = await fetch('/api/export-pdf', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        data,
-        config,
-        approvals,
-        fileName: fileName || data.title || 'صورت-جلسه',
-      }),
+      body: JSON.stringify({ data, config, approvals, fileName }),
     });
 
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/pdf')) {
-      return await res.blob();
+    if (response.ok) {
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.includes('application/pdf')) {
+        const blob = await response.blob();
+        if (blob.size > 0) {
+          return blob;
+        }
+      }
     }
   } catch {
-    // Network or server unavailable — fall through to client-side PDF engine
+    // Server endpoint unavailable (e.g. static Cloudflare Pages deployment); fall back below
   }
 
-  // 2) Seamless browser-side fallback (for Cloudflare Pages / static hosting)
   return generateMinutesPdfClientSide(data, config, approvals);
 }

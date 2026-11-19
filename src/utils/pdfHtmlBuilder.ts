@@ -51,10 +51,16 @@ export function sanitizeAccentColor(color: unknown): string {
   return '#1E3A8A';
 }
 
-function sanitizeLogoDataUrl(url: unknown): string | null {
+export function sanitizeLogoDataUrl(url: unknown): string | null {
   if (typeof url !== 'string') return null;
   const trimmed = url.trim();
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+  if (!trimmed) return null;
+  if (
+    /^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml)(;[a-zA-Z0-9\-=]+)*,/i.test(
+      trimmed
+    ) &&
+    !/[<>"']/.test(trimmed)
+  ) {
     return trimmed;
   }
   return null;
@@ -82,6 +88,11 @@ export interface BuildPdfHtmlOptions {
   embeddedFontCss?: string;
   extraHeadHtml?: string;
   forClientCanvas?: boolean;
+  resolvedLogo?: {
+    dataUrl: string;
+    widthPx: number;
+    heightPx: number;
+  } | null;
 }
 
 function renderMultilineParagraphs(rawText: string): string {
@@ -104,18 +115,19 @@ export function buildPdfDocumentHtml(
   options?: BuildPdfHtmlOptions
 ): string {
   const accentColor = sanitizeAccentColor(config.accentColor);
-  const logoDataUrl = sanitizeLogoDataUrl(config.logoDataUrl);
+  const logoDataUrl =
+    options?.resolvedLogo?.dataUrl ?? sanitizeLogoDataUrl(config.logoDataUrl);
   const pageSize = config.pageSize in PDF_PAGE_DIMENSIONS_MM ? config.pageSize : 'A4';
   const marginKey = config.margins in PDF_MARGIN_MM_MAP ? config.margins : 'normal';
   const lineKey = config.lineSpacing in PDF_LINE_HEIGHT_MAP ? config.lineSpacing : 'normal';
 
   const baseMarginMm = PDF_MARGIN_MM_MAP[marginKey];
   const hasBorder = config.pageBorder === 'single' || config.pageBorder === 'double';
-  const useTableFrame = hasBorder && !options?.forClientCanvas;
+  const useTableFrame = !options?.forClientCanvas;
   const outerMarginMm = hasBorder ? Math.max(10, baseMarginMm - 4) : baseMarginMm;
   const bottomOuterMarginMm = hasBorder
-    ? Math.max(18, outerMarginMm + 5)
-    : Math.max(20, baseMarginMm + 4);
+    ? Math.max(20, outerMarginMm + 6)
+    : Math.max(22, baseMarginMm + 5);
   const lineHeight = PDF_LINE_HEIGHT_MAP[lineKey];
   const fontSizePt =
     typeof config.fontSizePt === 'number' && config.fontSizePt >= 8 && config.fontSizePt <= 18
@@ -126,6 +138,13 @@ export function buildPdfDocumentHtml(
     typeof config.logoSize === 'number' && config.logoSize >= 24 && config.logoSize <= 140
       ? config.logoSize
       : 54;
+
+  const isCentered = config.headerStyle === 'centered' || config.logoPosition === 'center';
+  const isAccentBar = config.headerStyle === 'accent-bar';
+
+  const explicitLogoSizeStyle = options?.resolvedLogo
+    ? `width:${options.resolvedLogo.widthPx}px;height:${options.resolvedLogo.heightPx}px;`
+    : `height:${logoSizePx}px;width:auto;max-width:${isCentered ? 240 : 165}px;`;
 
   const fontStack =
     config.fontFamily === 'naskh'
@@ -150,11 +169,17 @@ export function buildPdfDocumentHtml(
     metaItems.push(toPersianDigitsPdf(`پیوست: ${data.attachment}`));
   }
 
-  const isCentered = config.headerStyle === 'centered' || config.logoPosition === 'center';
-  const isAccentBar = config.headerStyle === 'accent-bar';
   const topPhrase = (config.topPhrase || '').trim();
   const orgName = (config.organizationName || '').trim();
   const deptName = (config.departmentName || '').trim();
+
+  const renderLogoElement = (centered: boolean) => {
+    if (!logoDataUrl) return '';
+    const wrapperClass = centered
+      ? 'logo-center-wrap'
+      : `logo-side-wrap ${isAccentBar ? 'logo-on-accent' : ''}`;
+    return `<div class="${wrapperClass}"><img src="${logoDataUrl}" alt="لوگو" class="logo-img" style="${explicitLogoSizeStyle}" /></div>`;
+  };
 
   const headerHtml = `
     <header class="doc-header">
@@ -169,11 +194,7 @@ export function buildPdfDocumentHtml(
         isCentered
           ? `
         <div class="header-centered" style="border-bottom: 2px solid ${accentColor};">
-          ${
-            logoDataUrl
-              ? `<div class="logo-center-wrap"><img src="${logoDataUrl}" alt="لوگو" style="height:${logoSizePx}px;width:auto;object-fit:contain;" /></div>`
-              : ''
-          }
+          ${renderLogoElement(true)}
           ${
             orgName
               ? `<div class="org-title" style="color:${accentColor};font-size:${baseFontPx + 5}px;">${escapeHtml(
@@ -208,14 +229,8 @@ export function buildPdfDocumentHtml(
             : `border-bottom:2px solid ${accentColor};`
         }">
           <div class="header-brand">
-            ${
-              logoDataUrl && config.logoPosition === 'right'
-                ? `<img src="${logoDataUrl}" alt="لوگو" class="logo-side ${
-                    isAccentBar ? 'logo-on-accent' : ''
-                  }" style="height:${logoSizePx}px;" />`
-                : ''
-            }
-            <div>
+            ${config.logoPosition === 'right' ? renderLogoElement(false) : ''}
+            <div class="header-titles">
               ${
                 orgName
                   ? `<div class="org-title" style="color:${
@@ -242,13 +257,7 @@ export function buildPdfDocumentHtml(
                     .join('')}</div>`
                 : ''
             }
-            ${
-              logoDataUrl && config.logoPosition === 'left'
-                ? `<img src="${logoDataUrl}" alt="لوگو" class="logo-side ${
-                    isAccentBar ? 'logo-on-accent' : ''
-                  }" style="height:${logoSizePx}px;" />`
-                : ''
-            }
+            ${config.logoPosition === 'left' ? renderLogoElement(false) : ''}
           </div>
         </div>
       `
@@ -319,11 +328,11 @@ export function buildPdfDocumentHtml(
         }
 
         return `
-          <section class="sec-attendees-top avoid-break">
+          <section class="sec-attendees-top avoid-break" data-pdf-section="attendees">
             <div class="inline-attendees" style="font-size:${Math.max(
-              10,
-              baseFontPx - 2
-            )}px;line-height:1.45;">
+              11,
+              baseFontPx - 1
+            )}px;line-height:1.55;">
               ${
                 presentNames.length > 0
                   ? `<div class="inline-row"><span class="inline-label" style="color:#0f172a;">حاضرین:</span><span>${escapeHtml(
@@ -357,7 +366,7 @@ export function buildPdfDocumentHtml(
       if (section.id === 'metadata' && infoPairs.length > 0) {
         const lastRowStart = infoPairs.length - (infoPairs.length % 2 === 0 ? 2 : 1);
         return `
-          <section class="sec-block avoid-break">
+          <section class="sec-block avoid-break" data-pdf-section="metadata">
             <div class="meta-grid" style="font-size:${baseFontPx - 1}px;">
               ${infoPairs
                 .map(([label, value], i) => {
@@ -375,7 +384,7 @@ export function buildPdfDocumentHtml(
 
       if (section.id === 'agenda' && (data.agendaItems || []).length > 0) {
         return `
-          <section class="sec-block">
+          <section class="sec-block" data-pdf-section="agenda">
             ${renderSectionHeading('دستور جلسه')}
             <ol class="num-list">
               ${data.agendaItems
@@ -397,7 +406,7 @@ export function buildPdfDocumentHtml(
 
       if (section.id === 'summary' && (data.summary || '').trim()) {
         return `
-          <section class="sec-block">
+          <section class="sec-block" data-pdf-section="summary">
             ${renderSectionHeading('شرح مذاکرات و گزارش مباحث')}
             <div class="summary-text">${renderMultilineParagraphs(data.summary)}</div>
           </section>
@@ -406,7 +415,7 @@ export function buildPdfDocumentHtml(
 
       if (section.id === 'resolutions' && (data.resolutions || []).length > 0) {
         return `
-          <section class="sec-block">
+          <section class="sec-block" data-pdf-section="resolutions">
             ${renderSectionHeading('مصوبات')}
             <ol class="num-list">
               ${data.resolutions
@@ -428,7 +437,7 @@ export function buildPdfDocumentHtml(
 
       if (section.id === 'decisions' && (data.decisions || []).length > 0) {
         return `
-          <section class="sec-block">
+          <section class="sec-block" data-pdf-section="decisions">
             ${renderSectionHeading('پیگیری اقدامات')}
             <table class="doc-table" style="font-size:${baseFontPx - 1}px;">
               <thead>
@@ -470,7 +479,7 @@ export function buildPdfDocumentHtml(
 
       if (section.id === 'nextMeeting' && (data.nextMeeting || '').trim()) {
         return `
-          <section class="sec-block avoid-break">
+          <section class="sec-block avoid-break" data-pdf-section="nextMeeting">
             ${renderSectionHeading('جلسه بعدی و توضیحات تکمیلی')}
             <div class="summary-text">${renderMultilineParagraphs(data.nextMeeting)}</div>
           </section>
@@ -507,7 +516,7 @@ export function buildPdfDocumentHtml(
             : 0;
 
           return `
-            <section class="sec-block avoid-break" style="margin-top:8px;">
+            <section class="sec-block avoid-break" data-pdf-section="signatories" style="margin-top:8px;">
               ${renderSectionHeading('امضاکنندگان و تایید نهایی')}
               <div class="sig-grid" style="grid-template-columns:repeat(${cols}, minmax(0, 1fr));">
                 ${resolvedSignatories
@@ -560,7 +569,7 @@ export function buildPdfDocumentHtml(
               ${
                 hasApprovalsData
                   ? `<div class="sig-summary-bar" style="margin-top:8px; padding:6px 10px; background:#F8FAFC; border:1px solid #E2E8F0; border-radius:4px; font-size:${Math.max(10, baseFontPx - 4)}px; color:#475569; display:flex; justify-content:space-between; align-items:center;">
-                      <div><strong>وضعیت تاییدیه ها:</strong> ${toPersianDigitsPdf(approvedCount)} از ${toPersianDigitsPdf(resolvedSignatories.length)} نفر تایید کرده‌اند</div>
+                      <div><strong>وضعیت تاییدیه‌ها:</strong> ${toPersianDigitsPdf(approvedCount)} از ${toPersianDigitsPdf(resolvedSignatories.length)} نفر تایید کرده‌اند</div>
                       <div style="color:#64748B;">نسخه به‌روزرسانی‌شده (پس از اعمال تغییرات)</div>
                     </div>`
                   : ''
@@ -584,6 +593,10 @@ export function buildPdfDocumentHtml(
         ? `border: 1.5px solid ${accentColor};`
         : '';
 
+  const frameTopPadMm = hasBorder ? 9 : 4;
+  const frameBottomPadMm = hasBorder ? 14 : 10;
+  const frameSidePadMm = hasBorder ? 9 : 2;
+
   return `<!doctype html>
 <html lang="fa" dir="rtl">
   <head>
@@ -595,7 +608,7 @@ export function buildPdfDocumentHtml(
       @page {
         size: ${pageSize};
         margin: ${outerMarginMm}mm ${outerMarginMm}mm ${bottomOuterMarginMm}mm ${outerMarginMm}mm;
-        ${useTableFrame ? pageBorderCss : ''}
+        ${useTableFrame && hasBorder ? pageBorderCss : ''}
         @bottom-center {
           content: "${escapedFooterPrefix}صفحه " counter(page, persian) " از " counter(pages, persian);
           direction: rtl;
@@ -618,7 +631,6 @@ export function buildPdfDocumentHtml(
         font-family: ${fontStack};
         font-size: ${baseFontPx}px;
         line-height: ${lineHeight};
-        font-variant-numeric: tabular-nums;
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
       }
@@ -639,19 +651,19 @@ export function buildPdfDocumentHtml(
       }
 
       .pdf-page-frame > thead > tr > td.pdf-frame-top {
-        height: 7mm;
+        height: ${frameTopPadMm}mm;
         padding: 0;
         border: 0;
       }
 
       .pdf-page-frame > tfoot > tr > td.pdf-frame-bottom {
-        height: 9mm;
+        height: ${frameBottomPadMm}mm;
         padding: 0;
         border: 0;
       }
 
       .pdf-page-frame > tbody > tr > td.pdf-frame-body {
-        padding: 0 7mm;
+        padding: 0 ${frameSidePadMm}mm;
         border: 0;
         vertical-align: top;
       }
@@ -666,7 +678,9 @@ export function buildPdfDocumentHtml(
       }
 
       .doc-header {
-        margin-bottom: 20px;
+        margin-bottom: 18px;
+        padding-top: 2px;
+        overflow: visible;
       }
 
       .top-phrase {
@@ -678,13 +692,44 @@ export function buildPdfDocumentHtml(
 
       .header-centered {
         text-align: center;
-        padding-bottom: 14px;
+        padding: 4px 4px 14px 4px;
+        overflow: visible;
       }
 
       .logo-center-wrap {
         display: flex;
         justify-content: center;
+        align-items: center;
         margin-bottom: 10px;
+        padding: 2px;
+        overflow: visible;
+      }
+
+      .logo-side-wrap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        padding: 2px;
+        overflow: visible;
+      }
+
+      .logo-on-accent {
+        background: rgba(255, 255, 255, 0.96);
+        padding: 6px;
+        border-radius: 4px;
+      }
+
+      .logo-img {
+        display: block;
+        object-fit: contain;
+        margin: 0;
+        padding: 0;
+        border: none;
+      }
+
+      .header-titles {
+        min-width: 0;
       }
 
       .org-title {
@@ -715,15 +760,16 @@ export function buildPdfDocumentHtml(
         align-items: center;
         justify-content: space-between;
         gap: 16px;
+        overflow: visible;
       }
 
       .header-standard {
-        padding-bottom: 14px;
+        padding: 4px 2px 14px 2px;
       }
 
       .header-accent-bar {
         padding: 14px 18px;
-        border-radius: 3px;
+        border-radius: 4px;
       }
 
       .header-brand {
@@ -731,6 +777,7 @@ export function buildPdfDocumentHtml(
         align-items: center;
         gap: 14px;
         min-width: 0;
+        overflow: visible;
       }
 
       .header-meta-wrap {
@@ -738,23 +785,12 @@ export function buildPdfDocumentHtml(
         align-items: center;
         gap: 14px;
         flex-shrink: 0;
+        overflow: visible;
       }
 
       .header-meta {
         text-align: left;
         line-height: 1.65;
-      }
-
-      .logo-side {
-        width: auto;
-        object-fit: contain;
-        flex-shrink: 0;
-      }
-
-      .logo-on-accent {
-        background: rgba(255, 255, 255, 0.95);
-        padding: 4px;
-        border-radius: 3px;
       }
 
       .doc-title {
@@ -766,7 +802,7 @@ export function buildPdfDocumentHtml(
       }
 
       .sec-attendees-top {
-        margin-bottom: 10px;
+        margin-bottom: 12px;
       }
 
       .sec-block {
@@ -809,7 +845,7 @@ export function buildPdfDocumentHtml(
       }
 
       .inline-row {
-        padding: 4px 10px;
+        padding: 6px 12px;
         color: #1e293b;
         display: flex;
         align-items: baseline;
@@ -862,6 +898,8 @@ export function buildPdfDocumentHtml(
         gap: 8px;
         margin-bottom: 6px;
         color: #1e293b;
+        break-inside: avoid;
+        page-break-inside: avoid;
       }
 
       .num-prefix {
