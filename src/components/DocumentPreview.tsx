@@ -142,6 +142,8 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
   const fontClass = FONT_CLASS_MAP[config.fontFamily];
   const lineHeight = LINE_HEIGHT_MAP[config.lineSpacing];
   const baseFontPx = Math.round(config.fontSizePt * 1.333);
+  const contentFontPx = Math.max(10, Number((baseFontPx - 1.5).toFixed(1)));
+  const tableFontPx = Math.max(9.5, Number((baseFontPx - 2).toFixed(1)));
 
   useLayoutEffect(() => {
     const el = articleRef.current;
@@ -575,7 +577,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
       style={{
         color: config.accentColor,
         borderTop: `1.5px solid ${config.accentColor}`,
-        fontSize: `${baseFontPx + 2}px`,
+        fontSize: `${baseFontPx + 1}px`,
       }}
     >
       <span>{title}</span>
@@ -714,7 +716,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                   <div
                     className="border border-slate-200 bg-slate-50/70 divide-y divide-slate-200"
                     style={{
-                      fontSize: `${Math.max(10, baseFontPx - 2)}px`,
+                      fontSize: `${Math.max(9.5, baseFontPx - 2.5)}px`,
                       lineHeight: 1.45,
                     }}
                   >
@@ -771,7 +773,10 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
               return (
                 <section key={section.id}>
                   {renderSectionHeading('دستور جلسه', 'agenda')}
-                  <ol className="space-y-1.5 pr-1 tabular-nums">
+                  <ol
+                    className="space-y-1.5 pr-1 tabular-nums"
+                    style={{ fontSize: `${contentFontPx}px` }}
+                  >
                     {data.agendaItems.map((item, idx) => (
                       <li key={item.id} className="flex items-start gap-2">
                         <span className="font-bold shrink-0" style={{ color: config.accentColor }}>
@@ -790,7 +795,10 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
               return (
                 <section key={section.id}>
                   {renderSectionHeading('شرح مذاکرات و گزارش مباحث', 'summary')}
-                  <div className="space-y-1.5 text-right text-slate-800 whitespace-pre-line">
+                  <div
+                    className="space-y-1.5 text-right text-slate-800 whitespace-pre-line"
+                    style={{ fontSize: `${contentFontPx}px` }}
+                  >
                     {toPersianDigits(data.summary)}
                   </div>
                   {renderSectionComments('summary')}
@@ -802,7 +810,10 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
               return (
                 <section key={section.id}>
                   {renderSectionHeading('مصوبات', 'resolutions')}
-                  <ol className="space-y-1.5 pr-1 tabular-nums">
+                  <ol
+                    className="space-y-1.5 pr-1 tabular-nums"
+                    style={{ fontSize: `${contentFontPx}px` }}
+                  >
                     {data.resolutions.map((item, idx) => (
                       <li key={item.id} className="flex items-start gap-2">
                         <span className="font-bold shrink-0" style={{ color: config.accentColor }}>
@@ -823,7 +834,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                   {renderSectionHeading('پیگیری اقدامات', 'decisions')}
                   <table
                     className="w-full border-collapse tabular-nums"
-                    style={{ fontSize: `${baseFontPx - 1}px` }}
+                    style={{ fontSize: `${tableFontPx}px` }}
                   >
                     <thead>
                       <tr style={{ backgroundColor: config.accentColor, color: '#ffffff' }}>
@@ -875,7 +886,10 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
               return (
                 <section key={section.id}>
                   {renderSectionHeading('جلسه بعدی و توضیحات تکمیلی', 'nextMeeting')}
-                  <p className="text-slate-800 whitespace-pre-line">
+                  <p
+                    className="text-slate-800 whitespace-pre-line"
+                    style={{ fontSize: `${contentFontPx}px` }}
+                  >
                     {toPersianDigits(data.nextMeeting)}
                   </p>
                 </section>
@@ -933,14 +947,14 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                             <div>
                               <div
                                 className="font-bold text-slate-900"
-                                style={{ fontSize: `${baseFontPx - 1}px` }}
+                                style={{ fontSize: `${contentFontPx}px` }}
                               >
                                 {toPersianDigits(sig.name)}
                               </div>
                               {sig.role && (
                                 <div
                                   className="text-slate-500 mt-0.5"
-                                  style={{ fontSize: `${baseFontPx - 3}px` }}
+                                  style={{ fontSize: `${Math.max(9, baseFontPx - 3.5)}px` }}
                                 >
                                   {toPersianDigits(sig.role)}
                                 </div>

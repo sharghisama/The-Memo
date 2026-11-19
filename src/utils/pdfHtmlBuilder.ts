@@ -134,6 +134,10 @@ export function buildPdfDocumentHtml(
       ? config.fontSizePt
       : 10.5;
   const baseFontPx = Math.round(fontSizePt * 1.333);
+  const contentFontPx = Math.max(10, Number((baseFontPx - 1.5).toFixed(1)));
+  const tableFontPx = Math.max(9.5, Number((baseFontPx - 2).toFixed(1)));
+  const metaFontPx = baseFontPx - 1;
+  const attendeesFontPx = Math.max(9.5, Number((baseFontPx - 2.5).toFixed(1)));
   const logoSizePx =
     typeof config.logoSize === 'number' && config.logoSize >= 24 && config.logoSize <= 140
       ? config.logoSize
@@ -267,7 +271,7 @@ export function buildPdfDocumentHtml(
 
   const renderSectionHeading = (title: string) =>
     `<h2 class="section-heading" style="color:${accentColor};border-top:1.5px solid ${accentColor};padding-top:8px;font-size:${
-      baseFontPx + 2
+      baseFontPx + 1
     }px;">${escapeHtml(title)}</h2>`;
 
   const infoPairs: Array<[string, string]> = [];
@@ -329,10 +333,7 @@ export function buildPdfDocumentHtml(
 
         return `
           <section class="sec-attendees-top avoid-break" data-pdf-section="attendees">
-            <div class="inline-attendees" style="font-size:${Math.max(
-              11,
-              baseFontPx - 1
-            )}px;line-height:1.55;">
+            <div class="inline-attendees" style="font-size:${attendeesFontPx}px;line-height:1.55;">
               ${
                 presentNames.length > 0
                   ? `<div class="inline-row"><span class="inline-label" style="color:#0f172a;">حاضرین:</span><span>${escapeHtml(
@@ -439,7 +440,7 @@ export function buildPdfDocumentHtml(
         return `
           <section class="sec-block" data-pdf-section="decisions">
             ${renderSectionHeading('پیگیری اقدامات')}
-            <table class="doc-table" style="font-size:${baseFontPx - 1}px;">
+            <table class="doc-table" style="font-size:${tableFontPx}px;">
               <thead>
                 <tr style="background-color:${accentColor};color:#ffffff;">
                   <th style="width:42px;text-align:center;">ردیف</th>
@@ -525,14 +526,15 @@ export function buildPdfDocumentHtml(
                     return `
                     <div class="sig-card ${matchedApproval ? 'sig-approved' : ''}">
                       <div>
-                        <div class="sig-name" style="font-size:${baseFontPx - 1}px;">${escapeHtml(
+                        <div class="sig-name" style="font-size:${contentFontPx}px;">${escapeHtml(
                           toPersianDigitsPdf(sig.name)
                         )}</div>
                         ${
                           sig.role
-                            ? `<div class="sig-role" style="font-size:${
-                                baseFontPx - 3
-                              }px;">${escapeHtml(toPersianDigitsPdf(sig.role))}</div>`
+                            ? `<div class="sig-role" style="font-size:${Math.max(
+                                9,
+                                baseFontPx - 3.5
+                              )}px;">${escapeHtml(toPersianDigitsPdf(sig.role))}</div>`
                             : ''
                         }
                       </div>
@@ -860,6 +862,7 @@ export function buildPdfDocumentHtml(
       .doc-table {
         width: 100%;
         border-collapse: collapse;
+        font-size: ${tableFontPx}px;
       }
 
       .doc-table thead {
@@ -898,6 +901,7 @@ export function buildPdfDocumentHtml(
         gap: 8px;
         margin-bottom: 6px;
         color: #1e293b;
+        font-size: ${contentFontPx}px;
         break-inside: avoid;
         page-break-inside: avoid;
       }
@@ -910,6 +914,7 @@ export function buildPdfDocumentHtml(
       .summary-text {
         text-align: right;
         color: #1e293b;
+        font-size: ${contentFontPx}px;
       }
 
       .summary-line {
