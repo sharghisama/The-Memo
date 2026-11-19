@@ -673,14 +673,14 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         </div>
       ) : (
         <>
-          {/* 2. Live Preview Section for non-fullscreen stacked mode (< lg) */}
+          {/* 2. Live Preview Section directly below Smart Converter for stacked/single-column mode (< lg) */}
           {renderLivePreview && (
             <div id="live-preview-section" className="scroll-mt-4">
               {renderLivePreview(handleJumpToSection)}
             </div>
           )}
 
-          {/* 3. Editing Elements (Directly below Smart Converter on desktop, after Live Preview on < lg) */}
+          {/* 3. Editing Elements below Live Preview */}
           <div className={`no-print space-y-5 pt-1 ${isReadOnly ? 'opacity-80' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
               <div>
