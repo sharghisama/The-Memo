@@ -870,7 +870,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                           <td className="py-2 px-2 text-center border border-slate-300 text-slate-700">
                             {toPersianDigits(dec.deadline) || '—'}
                           </td>
-                          <td className="py-2 px-2 text-center border border-slate-300 font-medium text-slate-800">
+                          <td className="py-2 px-2 text-center border border-slate-300 font-normal text-slate-700">
                             {toPersianDigits(dec.status)}
                           </td>
                         </tr>

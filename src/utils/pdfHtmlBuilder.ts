@@ -465,7 +465,7 @@ export function buildPdfDocumentHtml(
                     <td style="text-align:center;color:#334155;">${
                       escapeHtml(toPersianDigitsPdf(dec.deadline)) || '—'
                     }</td>
-                    <td style="text-align:center;font-weight:500;color:#1e293b;">${escapeHtml(
+                    <td style="text-align:center;font-weight:normal;color:#334155;">${escapeHtml(
                       toPersianDigitsPdf(dec.status)
                     )}</td>
                   </tr>
