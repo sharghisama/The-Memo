@@ -9,6 +9,7 @@ import {
 } from 'firebase/auth';
 import {
   Timestamp,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -34,12 +35,14 @@ import {
 import type {
   CommentSectionKey,
   GroupMember,
+  InviteRole,
   MeetingGroup,
   MeetingMinutesData,
   MinutesApproval,
   MinutesChangeActionType,
   MinutesChangeLog,
   MinutesComment,
+  MinutesInvite,
   ParticipantInfo,
   SavedMinutesFile,
   SavedTemplateProfile,
@@ -60,8 +63,15 @@ import {
   DEFAULT_GROUP_TEMPLATE_NAME,
   VALID_COMMENT_SECTIONS,
   computeApprovalQuorum,
+  findLinkedAttendeeForEmail,
   generateFirestoreDocId,
+  generateInviteToken,
+  getAttendanceStatusChangedEmails,
+  hasMinutesContentChanged,
+  isAttendeePresentOrLate,
+  isUserSecretaryOfFile,
   isValidFirestoreId,
+  isValidInviteToken,
   normalizeEmail,
   sanitizeCommentText,
   sanitizeFileName,
@@ -97,6 +107,40 @@ export interface SaveGroupArgs {
   members: GroupMember[];
 }
 
+export interface InvitePreviewInfo {
+  token: string;
+  minutesId: string;
+  minutesTitle: string;
+  role: InviteRole;
+  isAttendee: boolean;
+  createdByName: string;
+  alreadyMember: boolean;
+  alreadySecretary: boolean;
+  alreadyConfirmedAttendee: boolean;
+  isClosed: boolean;
+  allowLinkInvites: boolean;
+}
+
+export interface AcceptInviteResult {
+  minutesId: string;
+  role: InviteRole;
+  isAttendee: boolean;
+  joinedAsAttendee: boolean;
+  minutesTitle: string;
+  alreadySecretary: boolean;
+  alreadyMember: boolean;
+  upgradedToEditor: boolean;
+  upgradedToCommenter: boolean;
+}
+
+export interface InviteMemberByEmailArgs {
+  minutesId: string;
+  email: string;
+  name?: string;
+  role: InviteRole;
+  isAttendee: boolean;
+}
+
 interface FirebaseContextValue {
   user: User | null;
   userEmail: string;
@@ -110,6 +154,7 @@ interface FirebaseContextValue {
   signInWithGoogle: () => Promise<User | null>;
   logout: () => Promise<void>;
   cloudFiles: SavedMinutesFile[];
+  archivedMinutesIds: string[];
   filesLoading: boolean;
   cloudTemplates: SavedTemplateProfile[];
   templatesLoading: boolean;
@@ -120,11 +165,38 @@ interface FirebaseContextValue {
   activeComments: MinutesComment[];
   activeApprovals: MinutesApproval[];
   activeChangeLogs: MinutesChangeLog[];
+  activeInvites: MinutesInvite[];
   collabLoading: boolean;
   saveMinutesFile: (args: SaveMinutesFileArgs) => Promise<string>;
+  duplicateMinutesFile: (source: SavedMinutesFile) => Promise<string>;
   renameMinutesFile: (fileId: string, newName: string) => Promise<void>;
   deleteMinutesFile: (fileId: string) => Promise<void>;
+  archiveMinutesFile: (fileId: string) => Promise<void>;
+  unarchiveMinutesFile: (fileId: string) => Promise<void>;
   closeSharedMinutes: (minutesId: string) => Promise<void>;
+  createMinutesInvite: (
+    minutesId: string,
+    role: InviteRole,
+    minutesTitle?: string,
+    isAttendee?: boolean
+  ) => Promise<MinutesInvite>;
+  previewMinutesInvite: (inviteToken: string) => Promise<InvitePreviewInfo>;
+  revokeMinutesInvite: (inviteToken: string) => Promise<void>;
+  removeMinutesEditor: (minutesId: string, editorEmail: string) => Promise<void>;
+  setMinutesAllowLinkInvites: (minutesId: string, allowLinkInvites: boolean) => Promise<void>;
+  inviteMemberByEmail: (args: InviteMemberByEmailArgs) => Promise<void>;
+  updateParticipantRole: (minutesId: string, targetEmail: string, role: InviteRole) => Promise<void>;
+  transferMinutesSecretary: (minutesId: string, targetEmail: string) => Promise<void>;
+  acceptMinutesInvite: (
+    inviteToken: string,
+    options?: { acceptAsAttendee?: boolean }
+  ) => Promise<AcceptInviteResult>;
+  confirmMyAttendanceLink: (minutesId: string) => Promise<void>;
+  updateMyAttendeeProfile: (
+    minutesId: string,
+    profile: { name: string; role: string }
+  ) => Promise<void>;
+  unlinkMyAttendance: (minutesId: string) => Promise<void>;
   addSectionComment: (
     minutesId: string,
     sectionKey: CommentSectionKey,
@@ -210,6 +282,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [personalLoading, setPersonalLoading] = useState(false);
   const [sharedFiles, setSharedFiles] = useState<SavedMinutesFile[]>([]);
   const [sharedLoading, setSharedLoading] = useState(false);
+  const [archivedMinutesIds, setArchivedMinutesIds] = useState<string[]>([]);
   const [cloudTemplates, setCloudTemplates] = useState<SavedTemplateProfile[]>([]);
   const [templatesLoading, setTemplatesLoading] = useState(false);
   const [groups, setGroups] = useState<MeetingGroup[]>([]);
@@ -219,6 +292,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [activeComments, setActiveComments] = useState<MinutesComment[]>([]);
   const [activeApprovals, setActiveApprovals] = useState<MinutesApproval[]>([]);
   const [activeChangeLogs, setActiveChangeLogs] = useState<MinutesChangeLog[]>([]);
+  const [allCreatedInvites, setAllCreatedInvites] = useState<MinutesInvite[]>([]);
   const [collabLoading, setCollabLoading] = useState(false);
 
   const gmailAccessTokenRef = useRef<string | null>(null);
@@ -405,10 +479,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setHasGmailToken(false);
         setPersonalFiles([]);
         setSharedFiles([]);
+        setArchivedMinutesIds([]);
         setCloudTemplates([]);
         setGroups([]);
         setActiveComments([]);
         setActiveApprovals([]);
+        setActiveChangeLogs([]);
+        setAllCreatedInvites([]);
         setPersonalLoading(false);
         setSharedLoading(false);
         setTemplatesLoading(false);
@@ -476,6 +553,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             creatorUid: uid,
             creatorEmail: emailLower,
             creatorName: displayName,
+            secretaryEmail: emailLower,
+            secretaryName: displayName,
             chairpersonEmail: '',
             chairpersonName: toPersianDigits(minutesData.chairperson || ''),
             participantEmails: emailLower ? [emailLower] : [],
@@ -541,6 +620,26 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         handleFirestoreError(error, OperationType.LIST, templatesPath);
       }
     );
+
+    // 2b. Per-user archived minutes markers
+    const archivedPath = `users/${uid}/archivedMinutes`;
+    let unsubArchived: () => void = () => undefined;
+    if (user.emailVerified) {
+      const archivedQuery = query(
+        collection(db, 'users', uid, 'archivedMinutes'),
+        where('ownerId', '==', uid)
+      );
+      unsubArchived = onSnapshot(
+        archivedQuery,
+        (snapshot) => {
+          setArchivedMinutesIds(snapshot.docs.map((docSnap) => docSnap.id));
+        },
+        (error) => {
+          setAuthError(formatFirebaseUserMessage(error));
+          handleFirestoreError(error, OperationType.LIST, archivedPath);
+        }
+      );
+    }
 
     // 3. Collaborative Groups & Shared Minutes (requires verified email)
     let unsubGroups = () => {};
@@ -640,6 +739,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 }))
               : [];
 
+            const hasSecretaryField = typeof d.secretaryEmail === 'string';
+            const resolvedSecretaryEmail = hasSecretaryField
+              ? normalizeEmail(d.secretaryEmail)
+              : normalizeEmail(d.creatorEmail);
+            const resolvedSecretaryName = hasSecretaryField
+              ? toPersianDigits(String(d.secretaryName || ''))
+              : toPersianDigits(String(d.creatorName || ''));
+
             return {
               id: docSnap.id,
               source: 'shared',
@@ -661,6 +768,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               creatorUid: String(d.creatorUid || ''),
               creatorEmail: normalizeEmail(d.creatorEmail),
               creatorName: toPersianDigits(String(d.creatorName || '')),
+              secretaryEmail: resolvedSecretaryEmail,
+              secretaryName: resolvedSecretaryName,
               chairpersonEmail: normalizeEmail(d.chairpersonEmail),
               chairpersonName: toPersianDigits(
                 String(d.chairpersonName || minutesData.chairperson || '')
@@ -669,6 +778,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 ? d.participantEmails.map((em: unknown) => normalizeEmail(em))
                 : [],
               participants,
+              commenterEmails: Array.isArray(d.commenterEmails)
+                ? d.commenterEmails.map((em: unknown) => normalizeEmail(em)).filter(Boolean)
+                : [],
+              hasExplicitCommenterEmails: Array.isArray(d.commenterEmails),
+              editorEmails: Array.isArray(d.editorEmails)
+                ? d.editorEmails.map((em: unknown) => normalizeEmail(em)).filter(Boolean)
+                : [],
+              allowLinkInvites: d.allowLinkInvites !== false,
               minutesData,
               templateConfig,
               createdAtMs,
@@ -702,13 +819,62 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       );
     }
 
+    let unsubInvites: () => void = () => undefined;
+    if (user.emailVerified && emailLower) {
+      const invitesQuery = query(
+        collection(db, 'minutesInvites'),
+        where('createdByUid', '==', uid)
+      );
+      unsubInvites = onSnapshot(
+        invitesQuery,
+        (snapshot) => {
+          const list: MinutesInvite[] = snapshot.docs.map((docSnap) => {
+            const d = docSnap.data();
+            const createdAtMs = timestampToMs(d.createdAt);
+            const resolvedRole: InviteRole =
+              d.role === 'editor'
+                ? 'editor'
+                : d.role === 'commenter'
+                  ? 'commenter'
+                  : 'viewer';
+            return {
+              id: docSnap.id,
+              minutesId: String(d.minutesId || ''),
+              minutesTitle: toPersianDigits(String(d.minutesTitle || '')),
+              role: resolvedRole,
+              isAttendee: d.isAttendee === true,
+              createdByUid: String(d.createdByUid || ''),
+              createdByName: toPersianDigits(String(d.createdByName || '')),
+              active: d.active !== false,
+              createdAtMs,
+              createdAtLabel: formatPersianDateTime(createdAtMs),
+            };
+          });
+          list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+          setAllCreatedInvites(list);
+        },
+        (error) => {
+          console.warn('Could not subscribe to minutesInvites:', error);
+        }
+      );
+    }
+
     return () => {
       unsubPersonal();
       unsubTemplates();
+      unsubArchived();
       unsubGroups();
       unsubShared();
+      unsubInvites();
     };
   }, [authReady, user]);
+
+  const activeInvites = useMemo(() => {
+    if (!activeCollabMinutesId) return [];
+    return allCreatedInvites.filter(
+      (inv) => inv.minutesId === activeCollabMinutesId && inv.active
+    );
+  }, [allCreatedInvites, activeCollabMinutesId]);
 
   const hasActiveSharedMinutes = Boolean(
     activeCollabMinutesId && sharedFiles.some((f) => f.id === activeCollabMinutesId)
@@ -742,7 +908,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const commentsQuery = query(
       collection(db, 'minutes', activeCollabMinutesId, 'comments'),
-      where('participantEmails', 'array-contains', userEmail)
+      where('minutesId', '==', activeCollabMinutesId)
     );
     const unsubComments = onSnapshot(
       commentsQuery,
@@ -788,7 +954,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const approvalsQuery = query(
       collection(db, 'minutes', activeCollabMinutesId, 'approvals'),
-      where('participantEmails', 'array-contains', userEmail)
+      where('minutesId', '==', activeCollabMinutesId)
     );
     const unsubApprovals = onSnapshot(
       approvalsQuery,
@@ -830,7 +996,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const changeLogsQuery = query(
       collection(db, 'minutes', activeCollabMinutesId, 'changeLogs'),
-      where('participantEmails', 'array-contains', userEmail)
+      where('minutesId', '==', activeCollabMinutesId)
     );
     const unsubChangeLogs = onSnapshot(
       changeLogsQuery,
@@ -844,6 +1010,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             rawAction === 'updated' ||
             rawAction === 'renamed' ||
             rawAction === 'members_synced' ||
+            rawAction === 'secretary_transferred' ||
             rawAction === 'closed'
               ? rawAction
               : 'updated';
@@ -1108,9 +1275,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         (m) => m.groupId === groupId && m.status === 'open'
       );
       for (const m of openGroupMinutes) {
+        const requiredSecEntry = m.secretaryEmail
+          ? [{ email: m.secretaryEmail, name: m.secretaryName || m.secretaryEmail }]
+          : [];
         const syncedMinutesMembers = sanitizeGroupMembersList(
           syncedMembersList,
-          [{ email: m.creatorEmail, name: m.creatorName }],
+          requiredSecEntry,
           BLUEPRINT_LIMITS.PARTICIPANTS_MAX
         );
         if (syncedMinutesMembers.memberEmails.length === 0 && syncedMemberEmails.length === 0) {
@@ -1182,12 +1352,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         updatedAt: serverTimestamp(),
       });
 
-      // Also remove self from any open minutes of this group where user is not the secretary (creator)
+      // Also remove self from any open minutes of this group where user is not the active secretary
       const openGroupMinutes = sharedFiles.filter(
         (m) =>
           m.groupId === groupId &&
           m.status === 'open' &&
-          m.creatorEmail !== userEmail
+          !isUserSecretaryOfFile(m, user.uid, userEmail)
       );
       for (const m of openGroupMinutes) {
         try {
@@ -1203,11 +1373,17 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 (p) => normalizeEmail(p?.email) !== userEmail
               )
             : [];
-          await updateDoc(minRef, {
+          const leavePatch: Record<string, unknown> = {
             participantEmails: mParticipantEmails,
             participants: mParticipants,
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (Array.isArray(mData.editorEmails)) {
+            leavePatch.editorEmails = (mData.editorEmails as string[]).filter(
+              (em) => normalizeEmail(em) !== userEmail
+            );
+          }
+          await updateDoc(minRef, leavePatch);
         } catch {
           // Ignore individual open minutes sync issues
         }
@@ -1355,12 +1531,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const resolvedChairEmail = '';
     const resolvedChairName = '';
 
-    const creatorEmailForDoc = existingShared ? existingShared.creatorEmail : userEmail;
-    const creatorNameForDoc = existingShared ? existingShared.creatorName : myName;
+    const activeSecEmailForDoc = existingShared
+      ? existingShared.secretaryEmail
+      : userEmail;
+    const activeSecNameForDoc = existingShared
+      ? existingShared.secretaryName || existingShared.creatorName
+      : myName;
 
     const syncedMembers = sanitizeGroupMembersList(
       participants,
-      [{ email: creatorEmailForDoc, name: creatorNameForDoc }],
+      activeSecEmailForDoc ? [{ email: activeSecEmailForDoc, name: activeSecNameForDoc }] : [],
       BLUEPRINT_LIMITS.PARTICIPANTS_MAX
     );
 
@@ -1368,8 +1548,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (existingShared.status === 'closed') {
         throw new Error('این صورت‌جلسه توسط دبیر جلسه بسته شده و دیگر قابل ویرایش نیست.');
       }
-      if (existingShared.creatorUid !== uid) {
-        throw new Error('فقط دبیر (ایجادکننده صورت‌جلسه) مجاز به ویرایش این صورت‌جلسه است.');
+      const isSecretary = isUserSecretaryOfFile(existingShared, uid, userEmail);
+      const isInvitedEditor =
+        !isSecretary && (existingShared.editorEmails || []).includes(userEmail);
+
+      if (!isSecretary && !isInvitedEditor) {
+        throw new Error('فقط دبیر جلسه یا ویرایشگران دعوت‌شده مجاز به ویرایش این صورت‌جلسه هستند.');
       }
 
       const fileId = existingShared.id;
@@ -1378,11 +1562,141 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ? exportLabel.slice(0, BLUEPRINT_LIMITS.DATE_MAX)
         : (existingShared.lastExportedAt || '').slice(0, BLUEPRINT_LIMITS.DATE_MAX);
 
+      const existingMinutesCanonical = sanitizeMinutesDataForFirestore(existingShared.minutesData);
+
+      if (isInvitedEditor) {
+        // Action 1b: Invited Editor updates ONLY content/metadata fields (never membership, roles, status, or attendance statuses)
+        // Strictly preserve all attendance statuses, email links, and confirmation flags from the secretary-managed state.
+        const lockedAttendees = existingMinutesCanonical.attendees.map((existingAtt) => {
+          const isSelfRow = normalizeEmail(existingAtt.email || '') === userEmail;
+          if (!isSelfRow) return existingAtt;
+          const incomingSelf = cleanMinutes.attendees.find(
+            (a) => a.id === existingAtt.id || normalizeEmail(a.email || '') === userEmail
+          );
+          if (!incomingSelf) return existingAtt;
+          return {
+            ...existingAtt,
+            name: incomingSelf.name,
+            role: incomingSelf.role,
+          };
+        });
+
+        const editorSafeMinutes: MeetingMinutesData = {
+          ...cleanMinutes,
+          attendees: lockedAttendees,
+        };
+
+        const editorUpdateFields = {
+          fileName: cleanFileName,
+          title: editorSafeMinutes.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+          organizationName: cleanTemplate.organizationName.slice(0, BLUEPRINT_LIMITS.ORG_MAX),
+          meetingDate: editorSafeMinutes.date.slice(0, BLUEPRINT_LIMITS.DATE_MAX),
+          lastExportedAt: nextExportedAt,
+          minutesData: editorSafeMinutes,
+          templateConfig: cleanTemplate,
+        };
+
+        const hasContentChange = hasMinutesContentChanged(
+          existingMinutesCanonical,
+          editorUpdateFields.minutesData
+        );
+
+        const changeDescriptions = buildMinutesChangeDescriptions(existingShared, {
+          ...editorUpdateFields,
+          groupId: existingShared.groupId,
+          groupName: existingShared.groupName,
+          chairpersonEmail: existingShared.chairpersonEmail,
+          chairpersonName: existingShared.chairpersonName,
+          participants: existingShared.participants,
+        });
+
+        try {
+          if (hasContentChange) {
+            try {
+              const approvalsSnap = await getDocs(
+                query(
+                  collection(db, 'minutes', fileId, 'approvals'),
+                  where('minutesId', '==', fileId)
+                )
+              );
+              for (const approvalDoc of approvalsSnap.docs) {
+                await commitOfflineAwareWrite(
+                  deleteDoc(approvalDoc.ref),
+                  OperationType.DELETE,
+                  `minutes/${fileId}/approvals/${approvalDoc.id}`
+                );
+              }
+            } catch (approvalErr) {
+              console.warn('Could not clear prior approvals on editor update:', approvalErr);
+            }
+          }
+
+          await commitOfflineAwareWrite(
+            updateDoc(doc(db, 'minutes', fileId), {
+              ...editorUpdateFields,
+              updatedAt: serverTimestamp(),
+            }),
+            OperationType.UPDATE,
+            docPath
+          );
+
+          if (changeDescriptions.length > 0) {
+            await appendMinutesChangeLog({
+              minutesId: fileId,
+              actionType: 'updated',
+              changes: changeDescriptions,
+              participantEmails: existingShared.participantEmails,
+            });
+          }
+
+          return fileId;
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, docPath);
+        }
+      }
+
+      // Action 1a: Secretary full edit (preserves active editors/commenters still present in participantEmails)
+      const nextEditorEmails = (existingShared.editorEmails || []).filter(
+        (em) => em !== activeSecEmailForDoc && syncedMembers.memberEmails.includes(em)
+      );
+      const nextCommenterEmails = (existingShared.commenterEmails || []).filter(
+        (em) =>
+          em !== activeSecEmailForDoc &&
+          !nextEditorEmails.includes(em) &&
+          syncedMembers.memberEmails.includes(em)
+      );
+
+      const hasContentChange = hasMinutesContentChanged(existingMinutesCanonical, cleanMinutes);
+      const statusChangedEmails = getAttendanceStatusChangedEmails(
+        existingMinutesCanonical.attendees,
+        cleanMinutes.attendees
+      );
+      const statusChangedSet = new Set(statusChangedEmails);
+
+      // When the Secretary changes a linked member's attendance status (e.g. present <-> late <-> absent),
+      // require that specific member to re-confirm their new status & re-approve the minutes.
+      const finalMinutesData: MeetingMinutesData =
+        statusChangedSet.size > 0
+          ? {
+              ...cleanMinutes,
+              attendees: cleanMinutes.attendees.map((att) => {
+                const em = normalizeEmail(att.email || '');
+                if (em && statusChangedSet.has(em)) {
+                  return {
+                    ...att,
+                    attendanceConfirmed: false,
+                  };
+                }
+                return att;
+              }),
+            }
+          : cleanMinutes;
+
       const updateFields = {
         fileName: cleanFileName,
-        title: cleanMinutes.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+        title: finalMinutesData.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
         organizationName: cleanTemplate.organizationName.slice(0, BLUEPRINT_LIMITS.ORG_MAX),
-        meetingDate: cleanMinutes.date.slice(0, BLUEPRINT_LIMITS.DATE_MAX),
+        meetingDate: finalMinutesData.date.slice(0, BLUEPRINT_LIMITS.DATE_MAX),
         lastExportedAt: nextExportedAt,
         groupId: safeGroupId,
         groupName: safeGroupName,
@@ -1390,7 +1704,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         chairpersonName: resolvedChairName,
         participantEmails: syncedMembers.memberEmails,
         participants: syncedMembers.members,
-        minutesData: cleanMinutes,
+        commenterEmails: nextCommenterEmails,
+        editorEmails: nextEditorEmails,
+        allowLinkInvites: existingShared.allowLinkInvites !== false,
+        minutesData: finalMinutesData,
         templateConfig: cleanTemplate,
       };
 
@@ -1399,52 +1716,46 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...updateFields,
         status: existingShared.status,
         creatorUid: existingShared.creatorUid,
-        creatorEmail: creatorEmailForDoc,
-        creatorName: creatorNameForDoc,
+        creatorEmail: existingShared.creatorEmail,
+        creatorName: existingShared.creatorName,
+        secretaryEmail: activeSecEmailForDoc,
+        secretaryName: activeSecNameForDoc,
         createdAtLabel: existingShared.createdAtLabel,
       });
       if (validationError) {
         throw new Error(validationError);
       }
 
-      const existingEmailsSorted = [...existingShared.participantEmails]
-        .map((em) => normalizeEmail(em))
-        .filter(Boolean)
-        .sort();
-      const nextEmailsSorted = [...updateFields.participantEmails]
-        .map((em) => normalizeEmail(em))
-        .filter(Boolean)
-        .sort();
-      const existingMinutesCanonical = sanitizeMinutesDataForFirestore(existingShared.minutesData);
-      const hasSubstantiveChange =
-        existingShared.fileName !== updateFields.fileName ||
-        existingShared.title !== updateFields.title ||
-        existingShared.groupId !== updateFields.groupId ||
-        JSON.stringify(existingEmailsSorted) !== JSON.stringify(nextEmailsSorted) ||
-        JSON.stringify(existingMinutesCanonical) !== JSON.stringify(updateFields.minutesData);
-
       const changeDescriptions = buildMinutesChangeDescriptions(existingShared, updateFields);
 
       try {
-        // Clear prior approvals ONLY when substantive content, chairperson, or participants actually changed
-        // (never wipe approvals on export-only saves or visual template tweaks)
-        if (hasSubstantiveChange) {
+        // Approval invalidation rules:
+        // 1. If minutes CONTENT changed -> invalidate ALL prior approvals.
+        // 2. If ONLY members/attendees were added or removed (content unchanged) -> keep all valid approvals intact!
+        // 3. If a specific member's attendance status changed (present <-> late <-> absent) ->
+        //    invalidate ONLY that specific member's approval (they must re-confirm & re-approve).
+        if (hasContentChange || statusChangedSet.size > 0) {
           try {
             const approvalsSnap = await getDocs(
               query(
                 collection(db, 'minutes', fileId, 'approvals'),
-                where('participantEmails', 'array-contains', userEmail)
+                where('minutesId', '==', fileId)
               )
             );
             for (const approvalDoc of approvalsSnap.docs) {
-              await commitOfflineAwareWrite(
-                deleteDoc(approvalDoc.ref),
-                OperationType.DELETE,
-                `minutes/${fileId}/approvals/${approvalDoc.id}`
+              const appEmail = normalizeEmail(
+                (approvalDoc.data() as { email?: string })?.email || ''
               );
+              if (hasContentChange || (appEmail && statusChangedSet.has(appEmail))) {
+                await commitOfflineAwareWrite(
+                  deleteDoc(approvalDoc.ref),
+                  OperationType.DELETE,
+                  `minutes/${fileId}/approvals/${approvalDoc.id}`
+                );
+              }
             }
           } catch (approvalErr) {
-            console.warn('Could not clear prior approvals on update:', approvalErr);
+            console.warn('Could not clear invalidated approvals on update:', approvalErr);
           }
         }
 
@@ -1457,7 +1768,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           docPath
         );
 
-        // Log every non-template change (content, members, attendance, names, chairperson, etc.)
+        // Log every non-template change (content, members, attendance, names, etc.)
         if (changeDescriptions.length > 0) {
           await appendMinutesChangeLog({
             minutesId: fileId,
@@ -1488,6 +1799,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         creatorUid: uid,
         creatorEmail: userEmail,
         creatorName: myName,
+        secretaryEmail: userEmail,
+        secretaryName: myName,
         chairpersonEmail: resolvedChairEmail,
         chairpersonName: resolvedChairName,
         participantEmails: syncedMembers.memberEmails,
@@ -1506,6 +1819,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         await commitOfflineAwareWrite(
           setDoc(doc(db, 'minutes', fileId), {
             ...createBasePayload,
+            commenterEmails: [],
+            editorEmails: [],
+            allowLinkInvites: true,
+            lastJoinedInviteToken: '',
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
             closedAt: null,
@@ -1531,6 +1848,948 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
+  const duplicateMinutesFile = async (source: SavedMinutesFile): Promise<string> => {
+    if (!user || !user.emailVerified || !userEmail) {
+      throw new Error('برای کپی کردن صورت‌جلسه، ابتدا با حساب گوگل خود وارد شوید.');
+    }
+
+    const uid = user.uid;
+    if (!isValidFirestoreId(uid)) {
+      throw new Error('شناسه حساب کاربری معتبر نیست.');
+    }
+
+    const myName = toPersianDigits(user.displayName || userEmail).slice(
+      0,
+      BLUEPRINT_LIMITS.DISPLAY_NAME_MAX
+    );
+
+    const baseName = toPersianDigits(
+      (source.fileName || source.title || source.minutesData.title || 'صورت‌جلسه').trim()
+    );
+    const copiedFileName = sanitizeFileName(`کپی ${baseName}`, 'کپی صورت‌جلسه');
+    const copiedTitle = toPersianDigits(`کپی ${baseName}`).slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
+
+    const clonedMinutesData = sanitizeMinutesDataForFirestore({
+      ...source.minutesData,
+      title: copiedTitle,
+      secretary: myName,
+    });
+    const clonedTemplateConfig = sanitizeTemplateConfigForFirestore(source.templateConfig);
+
+    const fileId = generateFirestoreDocId('min');
+    const docPath = `minutes/${fileId}`;
+    const createdAtLabel = formatPersianDateTime(Date.now()).slice(0, BLUEPRINT_LIMITS.DATE_MAX);
+
+    const createBasePayload = {
+      id: fileId,
+      fileName: copiedFileName,
+      title: clonedMinutesData.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+      organizationName: clonedTemplateConfig.organizationName.slice(0, BLUEPRINT_LIMITS.ORG_MAX),
+      meetingDate: clonedMinutesData.date.slice(0, BLUEPRINT_LIMITS.DATE_MAX),
+      lastExportedAt: '',
+      status: 'open' as const,
+      groupId: '',
+      groupName: '',
+      creatorUid: uid,
+      creatorEmail: userEmail,
+      creatorName: myName,
+      secretaryEmail: userEmail,
+      secretaryName: myName,
+      chairpersonEmail: '',
+      chairpersonName: '',
+      participantEmails: [userEmail],
+      participants: [{ email: userEmail, name: myName }],
+      minutesData: clonedMinutesData,
+      templateConfig: clonedTemplateConfig,
+      createdAtLabel,
+    };
+
+    const validationError = validateSharedMinutesPayload(createBasePayload);
+    if (validationError) {
+      throw new Error(validationError);
+    }
+
+    try {
+      await commitOfflineAwareWrite(
+        setDoc(doc(db, 'minutes', fileId), {
+          ...createBasePayload,
+          commenterEmails: [],
+          editorEmails: [],
+          allowLinkInvites: true,
+          lastJoinedInviteToken: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          closedAt: null,
+          closedAtLabel: '',
+          closedByUid: '',
+          closedByEmail: '',
+          closedByName: '',
+        }),
+        OperationType.CREATE,
+        docPath
+      );
+      await appendMinutesChangeLog({
+        minutesId: fileId,
+        actionType: 'created',
+        summary: `ایجاد کپی از صورت‌جلسه «${baseName.slice(0, 100)}»`,
+        changes: [`ایجاد نسخه کپی «${copiedTitle.slice(0, 100)}» با نقش دبیر جدید`],
+        participantEmails: [userEmail],
+      });
+      return fileId;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, docPath);
+    }
+  };
+
+  const createMinutesInvite = async (
+    minutesId: string,
+    role: InviteRole,
+    minutesTitle?: string,
+    isAttendee = false
+  ): Promise<MinutesInvite> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) {
+      throw new Error('برای ساخت لینک اشتراک‌گذاری، ابتدا با حساب گوگل وارد شوید.');
+    }
+
+    const target = sharedFiles.find((f) => f.id === minutesId);
+    if (target) {
+      if (target.status === 'closed') {
+        throw new Error('صورت‌جلسه بسته شده امکان ساخت لینک دعوت جدید ندارد.');
+      }
+      if (!isUserSecretaryOfFile(target, user.uid, userEmail)) {
+        throw new Error('فقط دبیر فعال جلسه مجاز به ساخت لینک اشتراک‌گذاری است.');
+      }
+      if (target.allowLinkInvites === false) {
+        throw new Error('دعوت از طریق لینک برای این صورت‌جلسه غیرفعال است. ابتدا حالت دعوت با لینک را فعال کنید.');
+      }
+    }
+
+    const token = generateInviteToken();
+    const docPath = `minutesInvites/${token}`;
+    const safeTitle = toPersianDigits(
+      (minutesTitle || target?.title || target?.fileName || 'صورت‌جلسه').trim()
+    ).slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
+    const createdByName = toPersianDigits(user.displayName || userEmail).slice(
+      0,
+      BLUEPRINT_LIMITS.DISPLAY_NAME_MAX
+    );
+    const attendeeFlag = Boolean(isAttendee);
+
+    try {
+      await commitOfflineAwareWrite(
+        setDoc(doc(db, 'minutesInvites', token), {
+          id: token,
+          minutesId,
+          minutesTitle: safeTitle,
+          role,
+          isAttendee: attendeeFlag,
+          createdByUid: user.uid,
+          createdByName,
+          active: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.CREATE,
+        docPath
+      );
+      const now = Date.now();
+      return {
+        id: token,
+        minutesId,
+        minutesTitle: safeTitle,
+        role,
+        isAttendee: attendeeFlag,
+        createdByUid: user.uid,
+        createdByName,
+        active: true,
+        createdAtMs: now,
+        createdAtLabel: formatPersianDateTime(now),
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, docPath);
+    }
+  };
+
+  const setMinutesAllowLinkInvites = async (
+    minutesId: string,
+    allowLinkInvites: boolean
+  ): Promise<void> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) {
+      throw new Error('ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const target = sharedFiles.find((f) => f.id === minutesId);
+    if (!target) {
+      throw new Error('صورت‌جلسه مورد نظر یافت نشد.');
+    }
+    if (target.status === 'closed') {
+      throw new Error('صورت‌جلسه بسته شده قابل تغییر نیست.');
+    }
+    if (!isUserSecretaryOfFile(target, user.uid, userEmail)) {
+      throw new Error('فقط دبیر فعال جلسه می‌تواند روش دعوت را تغییر دهد.');
+    }
+    const docPath = `minutes/${minutesId}`;
+    try {
+      await commitOfflineAwareWrite(
+        updateDoc(doc(db, 'minutes', minutesId), {
+          allowLinkInvites: Boolean(allowLinkInvites),
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.UPDATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  };
+
+  const inviteMemberByEmail = async ({
+    minutesId,
+    email,
+    name,
+    role,
+    isAttendee,
+  }: InviteMemberByEmailArgs): Promise<void> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) {
+      throw new Error('ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const normEmail = normalizeEmail(email);
+    if (!normEmail || !normEmail.includes('@') || normEmail.length > BLUEPRINT_LIMITS.EMAIL_MAX) {
+      throw new Error('لطفاً یک آدرس ایمیل معتبر وارد کنید.');
+    }
+    const target = sharedFiles.find((f) => f.id === minutesId);
+    if (!target) {
+      throw new Error('ابتدا صورت‌جلسه را ذخیره کنید.');
+    }
+    if (target.status === 'closed') {
+      throw new Error('صورت‌جلسه بسته شده قابل تغییر نیست.');
+    }
+    if (!isUserSecretaryOfFile(target, user.uid, userEmail)) {
+      throw new Error('فقط دبیر فعال جلسه می‌تواند اعضا را دعوت کند.');
+    }
+    const activeSecEmail = target.secretaryEmail || target.creatorEmail;
+    if (normEmail === activeSecEmail) {
+      throw new Error('ایمیل واردشده متعلق به دبیر فعلی جلسه است.');
+    }
+
+    const displayName = toPersianDigits((name || '').trim() || normEmail.split('@')[0]).slice(
+      0,
+      BLUEPRINT_LIMITS.DISPLAY_NAME_MAX
+    );
+
+    const existingParticipants = target.participants || [];
+    const alreadyInList = existingParticipants.some((p) => normalizeEmail(p.email) === normEmail);
+    const nextParticipantsRaw = alreadyInList
+      ? existingParticipants
+      : [...existingParticipants, { email: normEmail, name: displayName }];
+
+    const synced = sanitizeGroupMembersList(
+      nextParticipantsRaw,
+      activeSecEmail ? [{ email: activeSecEmail, name: target.secretaryName || target.creatorName }] : [],
+      BLUEPRINT_LIMITS.PARTICIPANTS_MAX
+    );
+
+    const prevEditors = (target.editorEmails || []).filter(
+      (em) => em !== activeSecEmail && em !== normEmail && synced.memberEmails.includes(em)
+    );
+    const prevCommenters = (target.commenterEmails || []).filter(
+      (em) => em !== activeSecEmail && em !== normEmail && synced.memberEmails.includes(em)
+    );
+
+    const nextEditorEmails = role === 'editor' ? [...prevEditors, normEmail] : prevEditors;
+    const nextCommenterEmails = role === 'commenter' ? [...prevCommenters, normEmail] : prevCommenters;
+
+    let nextMinutesData = target.minutesData;
+    if (isAttendee) {
+      const existingAttendee = findLinkedAttendeeForEmail(target.minutesData.attendees, normEmail);
+      if (!existingAttendee) {
+        const newAttendee = {
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: displayName,
+          role: 'عضو جلسه',
+          status: 'present' as const,
+          present: true,
+          isSignatory: true,
+          email: normEmail,
+          attendanceConfirmed: false,
+        };
+        nextMinutesData = sanitizeMinutesDataForFirestore({
+          ...target.minutesData,
+          attendees: [...target.minutesData.attendees, newAttendee],
+        });
+      }
+    }
+
+    const docPath = `minutes/${minutesId}`;
+    try {
+      await commitOfflineAwareWrite(
+        updateDoc(doc(db, 'minutes', minutesId), {
+          participantEmails: synced.memberEmails,
+          participants: synced.members,
+          editorEmails: nextEditorEmails,
+          commenterEmails: nextCommenterEmails,
+          minutesData: nextMinutesData,
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.UPDATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  };
+
+  const updateParticipantRole = async (
+    minutesId: string,
+    targetEmail: string,
+    role: InviteRole
+  ): Promise<void> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) return;
+    const target = sharedFiles.find((f) => f.id === minutesId);
+    if (!target) return;
+    if (target.status === 'closed') {
+      throw new Error('صورت‌جلسه بسته شده قابل تغییر نیست.');
+    }
+    if (!isUserSecretaryOfFile(target, user.uid, userEmail)) {
+      throw new Error('فقط دبیر فعال جلسه می‌تواند سطح دسترسی اعضا را تغییر دهد.');
+    }
+    const normTarget = normalizeEmail(targetEmail);
+    const activeSecEmail = target.secretaryEmail || target.creatorEmail;
+    if (!normTarget || normTarget === activeSecEmail) return;
+
+    const baseEditors = (target.editorEmails || []).filter(
+      (em) => em !== normTarget && em !== activeSecEmail && target.participantEmails.includes(em)
+    );
+    const baseCommenters = (target.commenterEmails || []).filter(
+      (em) => em !== normTarget && em !== activeSecEmail && target.participantEmails.includes(em)
+    );
+
+    const nextEditors = role === 'editor' ? [...baseEditors, normTarget] : baseEditors;
+    const nextCommenters = role === 'commenter' ? [...baseCommenters, normTarget] : baseCommenters;
+
+    const docPath = `minutes/${minutesId}`;
+    try {
+      await commitOfflineAwareWrite(
+        updateDoc(doc(db, 'minutes', minutesId), {
+          editorEmails: nextEditors,
+          commenterEmails: nextCommenters,
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.UPDATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  };
+
+  const revokeMinutesInvite = async (inviteToken: string): Promise<void> => {
+    if (!user || !user.emailVerified || !isValidInviteToken(inviteToken)) return;
+    const docPath = `minutesInvites/${inviteToken}`;
+    try {
+      await commitOfflineAwareWrite(
+        deleteDoc(doc(db, 'minutesInvites', inviteToken)),
+        OperationType.DELETE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, docPath);
+    }
+  };
+
+  const removeMinutesEditor = async (minutesId: string, editorEmail: string): Promise<void> => {
+    if (!user || !user.emailVerified || !isValidFirestoreId(minutesId)) return;
+    const target = sharedFiles.find((f) => f.id === minutesId);
+    if (!target) return;
+    if (target.status === 'closed') {
+      throw new Error('صورت‌جلسه بسته شده قابل تغییر نیست.');
+    }
+    if (!isUserSecretaryOfFile(target, user.uid, userEmail)) {
+      throw new Error('فقط دبیر فعال جلسه می‌تواند دسترسی ویرایشگر را لغو کند.');
+    }
+    const normTarget = normalizeEmail(editorEmail);
+    const nextEditors = (target.editorEmails || []).filter((em) => em !== normTarget);
+    const docPath = `minutes/${minutesId}`;
+    try {
+      await commitOfflineAwareWrite(
+        updateDoc(doc(db, 'minutes', minutesId), {
+          editorEmails: nextEditors,
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.UPDATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  };
+
+  const transferMinutesSecretary = async (
+    minutesId: string,
+    targetEmail: string
+  ): Promise<void> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) {
+      throw new Error('برای انتقال نقش دبیر، ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const normTarget = normalizeEmail(targetEmail);
+    if (!normTarget || normTarget === userEmail) {
+      throw new Error('لطفاً یکی دیگر از اعضای عضو‌شده در صورت‌جلسه را انتخاب کنید.');
+    }
+
+    const docPath = `minutes/${minutesId}`;
+    const minRef = doc(db, 'minutes', minutesId);
+    const snap = await getDoc(minRef);
+    if (!snap.exists()) {
+      throw new Error('صورت‌جلسه مورد نظر یافت نشد.');
+    }
+
+    const raw = snap.data();
+    if (raw.status === 'closed') {
+      throw new Error('صورت‌جلسه بسته شده است و امکان انتقال نقش دبیر وجود ندارد.');
+    }
+
+    const currentSecEmail =
+      typeof raw.secretaryEmail === 'string'
+        ? normalizeEmail(raw.secretaryEmail)
+        : normalizeEmail(raw.creatorEmail);
+    if (currentSecEmail !== userEmail) {
+      throw new Error('فقط دبیر فعلی جلسه می‌تواند نقش دبیر را به عضو دیگری منتقل کند.');
+    }
+
+    const rawParticipantEmails = Array.isArray(raw.participantEmails)
+      ? (raw.participantEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
+      : [];
+    if (!rawParticipantEmails.includes(normTarget)) {
+      throw new Error('کاربر انتخاب‌شده هنوز در فهرست اعضای این صورت‌جلسه نیست.');
+    }
+
+    const rawParticipants = Array.isArray(raw.participants)
+      ? (raw.participants as Array<{ email?: string; name?: string }>)
+      : [];
+    const targetParticipant = rawParticipants.find((p) => normalizeEmail(p?.email) === normTarget);
+    const targetName = toPersianDigits(
+      String(targetParticipant?.name || normTarget)
+    ).slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+
+    const prevEditorEmails = Array.isArray(raw.editorEmails)
+      ? (raw.editorEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
+      : [];
+    const nextEditorEmails = prevEditorEmails.filter((em) => em !== normTarget);
+
+    const prevCommenterEmails = Array.isArray(raw.commenterEmails)
+      ? (raw.commenterEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
+      : [];
+    const nextCommenterEmails = prevCommenterEmails.filter((em) => em !== normTarget);
+
+    const currentSecName = toPersianDigits(
+      String(raw.secretaryName || raw.creatorName || user.displayName || userEmail)
+    ).slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+
+    try {
+      // Log transfer while caller is still the active secretary
+      await appendMinutesChangeLog({
+        minutesId,
+        actionType: 'secretary_transferred',
+        summary: `انتقال نقش دبیر جلسه از «${currentSecName}» به «${targetName}»`,
+        changes: [`انتقال نقش دبیر جلسه از «${currentSecName}» به «${targetName}»`],
+        participantEmails: rawParticipantEmails,
+      });
+
+      const updatePatch: Record<string, unknown> = {
+        secretaryEmail: normTarget,
+        secretaryName: targetName,
+        updatedAt: serverTimestamp(),
+      };
+      if (Array.isArray(raw.editorEmails)) {
+        updatePatch.editorEmails = nextEditorEmails;
+      }
+      if (Array.isArray(raw.commenterEmails)) {
+        updatePatch.commenterEmails = nextCommenterEmails;
+      }
+
+      await commitOfflineAwareWrite(
+        updateDoc(minRef, updatePatch),
+        OperationType.UPDATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  };
+
+  const previewMinutesInvite = async (inviteToken: string): Promise<InvitePreviewInfo> => {
+    if (!user || !user.emailVerified || !userEmail) {
+      throw new Error('برای بررسی لینک دعوت، ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const cleanToken = inviteToken.trim();
+    if (!isValidInviteToken(cleanToken)) {
+      throw new Error('لینک دعوت نامعتبر است.');
+    }
+
+    const inviteRef = doc(db, 'minutesInvites', cleanToken);
+    let inviteSnap;
+    try {
+      inviteSnap = await getDoc(inviteRef);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `minutesInvites/${cleanToken}`);
+    }
+
+    if (!inviteSnap || !inviteSnap.exists()) {
+      throw new Error('این لینک دعوت یافت نشد یا توسط دبیر جلسه لغو شده است.');
+    }
+
+    const invData = inviteSnap.data();
+    if (invData.active === false) {
+      throw new Error('این لینک دعوت توسط دبیر جلسه غیرفعال شده است.');
+    }
+
+    const minutesId = String(invData.minutesId || '');
+    const role: InviteRole =
+      invData.role === 'editor'
+        ? 'editor'
+        : invData.role === 'commenter'
+          ? 'commenter'
+          : 'viewer';
+    const isAttendee = invData.isAttendee === true;
+    const minutesTitle = toPersianDigits(String(invData.minutesTitle || 'صورت‌جلسه'));
+    const createdByName = toPersianDigits(String(invData.createdByName || 'دبیر جلسه'));
+    if (!isValidFirestoreId(minutesId)) {
+      throw new Error('شناسه صورت‌جلسه در لینک دعوت معتبر نیست.');
+    }
+
+    let alreadyMember = false;
+    let alreadySecretary = false;
+    let alreadyConfirmedAttendee = false;
+    let isClosed = false;
+    let allowLinkInvites = true;
+
+    try {
+      const existingSnap = await getDoc(doc(db, 'minutes', minutesId));
+      if (existingSnap.exists()) {
+        const d = existingSnap.data();
+        alreadyMember = true;
+        isClosed = d.status === 'closed';
+        allowLinkInvites = d.allowLinkInvites !== false;
+        const activeSecEmail =
+          typeof d.secretaryEmail === 'string'
+            ? normalizeEmail(d.secretaryEmail)
+            : normalizeEmail(d.creatorEmail);
+        alreadySecretary = Boolean(activeSecEmail && activeSecEmail === userEmail);
+        const liveMinutes = sanitizeMinutesDataForFirestore(d.minutesData as MeetingMinutesData);
+        const linked = findLinkedAttendeeForEmail(liveMinutes.attendees, userEmail);
+        alreadyConfirmedAttendee = Boolean(linked && linked.attendanceConfirmed !== false);
+      }
+    } catch {
+      // Expected for first-time joiners who are not yet participants
+    }
+
+    return {
+      token: cleanToken,
+      minutesId,
+      minutesTitle,
+      role,
+      isAttendee,
+      createdByName,
+      alreadyMember,
+      alreadySecretary,
+      alreadyConfirmedAttendee,
+      isClosed,
+      allowLinkInvites,
+    };
+  };
+
+  const acceptMinutesInvite = async (
+    inviteToken: string,
+    options?: { acceptAsAttendee?: boolean }
+  ): Promise<AcceptInviteResult> => {
+    if (!user || !user.emailVerified || !userEmail) {
+      throw new Error('برای پیوستن به صورت‌جلسه، ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const cleanToken = inviteToken.trim();
+    if (!isValidInviteToken(cleanToken)) {
+      throw new Error('لینک دعوت نامعتبر است.');
+    }
+
+    const inviteRef = doc(db, 'minutesInvites', cleanToken);
+    let inviteSnap;
+    try {
+      inviteSnap = await getDoc(inviteRef);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `minutesInvites/${cleanToken}`);
+    }
+
+    if (!inviteSnap || !inviteSnap.exists()) {
+      throw new Error('این لینک دعوت یافت نشد یا توسط دبیر جلسه لغو شده است.');
+    }
+
+    const invData = inviteSnap.data();
+    if (invData.active === false) {
+      throw new Error('این لینک دعوت توسط دبیر جلسه غیرفعال شده است.');
+    }
+
+    const minutesId = String(invData.minutesId || '');
+    const role: InviteRole =
+      invData.role === 'editor'
+        ? 'editor'
+        : invData.role === 'commenter'
+          ? 'commenter'
+          : 'viewer';
+    const inviteHasAttendee = invData.isAttendee === true;
+    const wantAttendee = inviteHasAttendee && options?.acceptAsAttendee === true;
+    const minutesTitle = toPersianDigits(String(invData.minutesTitle || 'صورت‌جلسه'));
+    if (!isValidFirestoreId(minutesId)) {
+      throw new Error('شناسه صورت‌جلسه در لینک دعوت معتبر نیست.');
+    }
+
+    const minutesRef = doc(db, 'minutes', minutesId);
+    const myName = toPersianDigits(user.displayName || userEmail).slice(
+      0,
+      BLUEPRINT_LIMITS.DISPLAY_NAME_MAX
+    );
+
+    const buildSelfAttendeeEntry = () => ({
+      id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: myName,
+      role: 'عضو جلسه',
+      status: 'present' as const,
+      present: true,
+      isSignatory: true,
+      email: userEmail,
+      attendanceConfirmed: true,
+    });
+
+    // First check if the signed-in user already has read access to this minutes
+    let alreadyReadableDoc: Record<string, unknown> | null = null;
+    try {
+      const existingSnap = await getDoc(minutesRef);
+      if (existingSnap.exists()) {
+        alreadyReadableDoc = existingSnap.data();
+      }
+    } catch {
+      // Permission denied expected when user is not yet a participant
+      alreadyReadableDoc = null;
+    }
+
+    if (alreadyReadableDoc) {
+      const activeSecEmail =
+        typeof alreadyReadableDoc.secretaryEmail === 'string'
+          ? normalizeEmail(alreadyReadableDoc.secretaryEmail)
+          : normalizeEmail(alreadyReadableDoc.creatorEmail);
+      const isSec = Boolean(activeSecEmail && activeSecEmail === userEmail);
+      if (isSec) {
+        return {
+          minutesId,
+          role,
+          isAttendee: inviteHasAttendee,
+          joinedAsAttendee: false,
+          minutesTitle,
+          alreadySecretary: true,
+          alreadyMember: true,
+          upgradedToEditor: false,
+          upgradedToCommenter: false,
+        };
+      }
+
+      if (alreadyReadableDoc.status === 'closed') {
+        return {
+          minutesId,
+          role,
+          isAttendee: inviteHasAttendee,
+          joinedAsAttendee: false,
+          minutesTitle,
+          alreadySecretary: false,
+          alreadyMember: true,
+          upgradedToEditor: false,
+          upgradedToCommenter: false,
+        };
+      }
+
+      const existingEditors = Array.isArray(alreadyReadableDoc.editorEmails)
+        ? (alreadyReadableDoc.editorEmails as unknown[]).map((em) => normalizeEmail(em))
+        : [];
+      const existingCommenters = Array.isArray(alreadyReadableDoc.commenterEmails)
+        ? (alreadyReadableDoc.commenterEmails as unknown[]).map((em) => normalizeEmail(em))
+        : [];
+      const isAlreadyEditor = existingEditors.includes(userEmail);
+      const isAlreadyCommenter = existingCommenters.includes(userEmail);
+
+      const liveMinutes = sanitizeMinutesDataForFirestore(
+        alreadyReadableDoc.minutesData as MeetingMinutesData
+      );
+      const existingLinkedAtt = findLinkedAttendeeForEmail(liveMinutes.attendees, userEmail);
+
+      const needsEditorUpgrade = role === 'editor' && !isAlreadyEditor;
+      const needsCommenterUpgrade = role === 'commenter' && !isAlreadyEditor && !isAlreadyCommenter;
+      const needsAppendAttendee = wantAttendee && !existingLinkedAtt;
+      const needsConfirmExistingAttendee =
+        wantAttendee && Boolean(existingLinkedAtt && existingLinkedAtt.attendanceConfirmed === false);
+
+      let joinedAsAttendee = Boolean(existingLinkedAtt && existingLinkedAtt.attendanceConfirmed !== false);
+
+      if (needsEditorUpgrade || needsCommenterUpgrade || needsAppendAttendee) {
+        const upgradePayload: Record<string, unknown> = {
+          lastJoinedInviteToken: cleanToken,
+          updatedAt: serverTimestamp(),
+        };
+        if (role === 'editor' && !isAlreadyEditor) {
+          upgradePayload.editorEmails = arrayUnion(userEmail);
+        } else if (role === 'commenter' && !isAlreadyCommenter) {
+          upgradePayload.commenterEmails = arrayUnion(userEmail);
+        }
+        if (needsAppendAttendee) {
+          upgradePayload['minutesData.attendees'] = arrayUnion(buildSelfAttendeeEntry());
+        }
+        try {
+          await commitOfflineAwareWrite(
+            updateDoc(minutesRef, upgradePayload),
+            OperationType.UPDATE,
+            `minutes/${minutesId}`
+          );
+          if (needsAppendAttendee) {
+            joinedAsAttendee = true;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('permission-denied') || msg.includes('Missing or insufficient')) {
+            throw new Error(
+              'امکان به‌روزرسانی دسترسی از طریق این لینک وجود ندارد؛ ممکن است لینک غیرفعال شده یا صورت‌جلسه بسته باشد.'
+            );
+          }
+          handleFirestoreError(err, OperationType.UPDATE, `minutes/${minutesId}`);
+        }
+      }
+
+      if (needsConfirmExistingAttendee && existingLinkedAtt) {
+        const confirmedAttendees = liveMinutes.attendees.map((att) =>
+          att.id === existingLinkedAtt.id || normalizeEmail(att.email || '') === userEmail
+            ? { ...att, attendanceConfirmed: true }
+            : att
+        );
+        await commitOfflineAwareWrite(
+          updateDoc(minutesRef, {
+            'minutesData.attendees': confirmedAttendees,
+            updatedAt: serverTimestamp(),
+          }),
+          OperationType.UPDATE,
+          `minutes/${minutesId}`
+        );
+        joinedAsAttendee = true;
+      }
+
+      return {
+        minutesId,
+        role,
+        isAttendee: inviteHasAttendee,
+        joinedAsAttendee,
+        minutesTitle,
+        alreadySecretary: false,
+        alreadyMember: true,
+        upgradedToEditor: needsEditorUpgrade,
+        upgradedToCommenter: needsCommenterUpgrade,
+      };
+    }
+
+    // First-time join via invite token (Action 5 in firestore.rules)
+    const joinPayload: Record<string, unknown> = {
+      participantEmails: arrayUnion(userEmail),
+      participants: arrayUnion({ email: userEmail, name: myName }),
+      lastJoinedInviteToken: cleanToken,
+      updatedAt: serverTimestamp(),
+    };
+    if (role === 'editor') {
+      joinPayload.editorEmails = arrayUnion(userEmail);
+    } else if (role === 'commenter') {
+      joinPayload.commenterEmails = arrayUnion(userEmail);
+    }
+    if (wantAttendee) {
+      joinPayload['minutesData.attendees'] = arrayUnion(buildSelfAttendeeEntry());
+    }
+
+    try {
+      await commitOfflineAwareWrite(
+        updateDoc(minutesRef, joinPayload),
+        OperationType.UPDATE,
+        `minutes/${minutesId}`
+      );
+      return {
+        minutesId,
+        role,
+        isAttendee: inviteHasAttendee,
+        joinedAsAttendee: wantAttendee,
+        minutesTitle,
+        alreadySecretary: false,
+        alreadyMember: false,
+        upgradedToEditor: false,
+        upgradedToCommenter: false,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('permission-denied') || msg.includes('Missing or insufficient')) {
+        throw new Error(
+          'امکان پیوستن به این صورت‌جلسه وجود ندارد. ممکن است دعوت با لینک غیرفعال شده، صورت‌جلسه بسته باشد یا ظرفیت اعضا تکمیل باشد.'
+        );
+      }
+      handleFirestoreError(err, OperationType.UPDATE, `minutes/${minutesId}`);
+    }
+  };
+
+  const confirmMyAttendanceLink = async (minutesId: string): Promise<void> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) {
+      throw new Error('ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const minRef = doc(db, 'minutes', minutesId);
+    const snap = await getDoc(minRef);
+    if (!snap.exists()) {
+      throw new Error('صورت‌جلسه مورد نظر یافت نشد.');
+    }
+    const raw = snap.data();
+    if (raw.status === 'closed') {
+      throw new Error('این صورت‌جلسه بسته شده و قابل تغییر نیست.');
+    }
+    const liveMinutes = sanitizeMinutesDataForFirestore(raw.minutesData as MeetingMinutesData);
+    const linked = findLinkedAttendeeForEmail(liveMinutes.attendees, userEmail);
+    if (!linked) {
+      throw new Error('ایمیل شما به هیچ ردیفی در فهرست حضار این صورت‌جلسه متصل نیست.');
+    }
+    const nextAttendees = liveMinutes.attendees.map((att) =>
+      normalizeEmail(att.email || '') === userEmail
+        ? { ...att, attendanceConfirmed: true }
+        : att
+    );
+    const docPath = `minutes/${minutesId}`;
+    try {
+      await commitOfflineAwareWrite(
+        updateDoc(minRef, {
+          'minutesData.attendees': nextAttendees,
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.UPDATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  };
+
+  const updateMyAttendeeProfile = async (
+    minutesId: string,
+    profile: { name: string; role: string }
+  ): Promise<void> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) {
+      throw new Error('ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const cleanName = toPersianDigits(profile.name.trim()).slice(0, 120);
+    const cleanRole = toPersianDigits(profile.role.trim()).slice(0, 120);
+    if (!cleanName) {
+      throw new Error('لطفاً نام خود را وارد کنید.');
+    }
+
+    const minRef = doc(db, 'minutes', minutesId);
+    const snap = await getDoc(minRef);
+    if (!snap.exists()) {
+      throw new Error('صورت‌جلسه مورد نظر یافت نشد.');
+    }
+    const raw = snap.data();
+    if (raw.status === 'closed') {
+      throw new Error('این صورت‌جلسه بسته شده و مشخصات حضار دیگر قابل ویرایش نیست.');
+    }
+    const liveMinutes = sanitizeMinutesDataForFirestore(raw.minutesData as MeetingMinutesData);
+    const linked = findLinkedAttendeeForEmail(liveMinutes.attendees, userEmail);
+    if (!linked) {
+      throw new Error('ایمیل شما به فهرست حضار این جلسه متصل نیست.');
+    }
+
+    // Strictly update ONLY own name and role — NEVER mutate attendance status (present/late/absent)
+    const nextAttendees = liveMinutes.attendees.map((att) =>
+      normalizeEmail(att.email || '') === userEmail
+        ? { ...att, name: cleanName, role: cleanRole }
+        : att
+    );
+    const nextSignatories = (liveMinutes.signatories || []).map((sig) =>
+      normalizeEmail(sig.email || '') === userEmail
+        ? { ...sig, name: cleanName, role: cleanRole }
+        : sig
+    );
+
+    const docPath = `minutes/${minutesId}`;
+    try {
+      await commitOfflineAwareWrite(
+        updateDoc(minRef, {
+          'minutesData.attendees': nextAttendees,
+          'minutesData.signatories': nextSignatories,
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.UPDATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  };
+
+  const unlinkMyAttendance = async (minutesId: string): Promise<void> => {
+    if (!user || !user.emailVerified || !userEmail || !isValidFirestoreId(minutesId)) {
+      throw new Error('ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const minRef = doc(db, 'minutes', minutesId);
+    const snap = await getDoc(minRef);
+    if (!snap.exists()) {
+      throw new Error('صورت‌جلسه مورد نظر یافت نشد.');
+    }
+    const raw = snap.data();
+    if (raw.status === 'closed') {
+      throw new Error(
+        'صورت‌جلسه بسته شده است؛ امکان خروج از نقش حضار یا حذف تاییدیه ثبت‌شده وجود ندارد.'
+      );
+    }
+
+    const liveMinutes = sanitizeMinutesDataForFirestore(raw.minutesData as MeetingMinutesData);
+    const hasLinkedAttendee = Boolean(findLinkedAttendeeForEmail(liveMinutes.attendees, userEmail));
+    const hasLinkedSignatory = (liveMinutes.signatories || []).some(
+      (sig) => normalizeEmail(sig.email || '') === userEmail
+    );
+
+    const docPath = `minutes/${minutesId}`;
+    if (hasLinkedAttendee || hasLinkedSignatory) {
+      // Disconnect email & confirmation from the attendee/signatory row; any written name remains completely unlinked
+      const nextAttendees = liveMinutes.attendees.map((att) =>
+        normalizeEmail(att.email || '') === userEmail
+          ? { ...att, email: '', attendanceConfirmed: false }
+          : att
+      );
+      const nextSignatories = (liveMinutes.signatories || []).map((sig) =>
+        normalizeEmail(sig.email || '') === userEmail ? { ...sig, email: '' } : sig
+      );
+      try {
+        await commitOfflineAwareWrite(
+          updateDoc(minRef, {
+            'minutesData.attendees': nextAttendees,
+            'minutesData.signatories': nextSignatories,
+            updatedAt: serverTimestamp(),
+          }),
+          OperationType.UPDATE,
+          docPath
+        );
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, docPath);
+      }
+    }
+
+    // Remove the user's own approval document while minutes is open
+    try {
+      const approvalRef = doc(db, 'minutes', minutesId, 'approvals', user.uid);
+      const approvalSnap = await getDoc(approvalRef);
+      if (approvalSnap.exists()) {
+        await commitOfflineAwareWrite(
+          deleteDoc(approvalRef),
+          OperationType.DELETE,
+          `minutes/${minutesId}/approvals/${user.uid}`
+        );
+      }
+    } catch (err) {
+      console.warn('Could not delete own approval during attendance unlink:', err);
+    }
+  };
+
   const renameMinutesFile = async (fileId: string, newName: string): Promise<void> => {
     if (!user || !isValidFirestoreId(fileId)) return;
     const cleanName = sanitizeFileName(newName, 'صورت‌جلسه');
@@ -1541,8 +2800,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (shared.status === 'closed') {
         throw new Error('صورت‌جلسه بسته شده قابل تغییر نام نیست.');
       }
-      if (shared.creatorUid !== user.uid) {
-        throw new Error('فقط دبیر (ایجادکننده صورت‌جلسه) مجاز به تغییر نام صورت‌جلسه است.');
+      const canRename =
+        isUserSecretaryOfFile(shared, user.uid, userEmail) ||
+        (shared.editorEmails || []).includes(userEmail);
+      if (!canRename) {
+        throw new Error('فقط دبیر یا ویرایشگران مجاز می‌توانند نام این صورت‌جلسه را تغییر دهند.');
       }
       const docPath = `minutes/${fileId}`;
       const updatedMinutesData = sanitizeMinutesDataForFirestore({
@@ -1605,21 +2867,131 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const shared = sharedFiles.find((f) => f.id === fileId);
 
     if (shared) {
-      if (shared.status === 'closed') {
-        throw new Error('صورت‌جلسه بسته شده قابل حذف نیست.');
+      if (!user.emailVerified || !userEmail) {
+        throw new Error('برای حذف دسترسی از صورت‌جلسه، ابتدا با حساب گوگل تاییدشده وارد شوید.');
       }
-      if (shared.creatorUid !== user.uid) {
-        throw new Error('فقط ایجادکننده (دبیر) می‌تواند صورت‌جلسه باز را حذف کند.');
-      }
+
       const docPath = `minutes/${fileId}`;
+      const minRef = doc(db, 'minutes', fileId);
+
       try {
-        await commitOfflineAwareWrite(
-          deleteDoc(doc(db, 'minutes', fileId)),
-          OperationType.DELETE,
-          docPath
+        const snap = await getDoc(minRef);
+        if (!snap.exists()) return;
+        const raw = snap.data();
+
+        const prevParticipantEmails = Array.isArray(raw.participantEmails)
+          ? (raw.participantEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
+          : [];
+        if (!prevParticipantEmails.includes(userEmail)) {
+          return;
+        }
+
+        const prevParticipants = Array.isArray(raw.participants)
+          ? (raw.participants as Array<{ email?: string; name?: string }>)
+          : [];
+        const prevEditorEmails = Array.isArray(raw.editorEmails)
+          ? (raw.editorEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
+          : [];
+        const prevCommenterEmails = Array.isArray(raw.commenterEmails)
+          ? (raw.commenterEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
+          : [];
+
+        const nextParticipantEmails = prevParticipantEmails.filter((em) => em !== userEmail);
+        const nextParticipants = prevParticipants.filter(
+          (p) => normalizeEmail(p?.email) !== userEmail
         );
+
+        const activeSecEmail =
+          typeof raw.secretaryEmail === 'string'
+            ? normalizeEmail(raw.secretaryEmail)
+            : normalizeEmail(raw.creatorEmail);
+        const isCurrentSecretary = Boolean(activeSecEmail && activeSecEmail === userEmail);
+
+        if (isCurrentSecretary) {
+          // Secretary leaves: document, comments, approvals & edits remain fully intact.
+          // Transfer Secretary role automatically to the FIRST person with edit access (editorEmails[0]),
+          // or fall back to the first remaining joined member if there are no editors.
+          const remainingEditors = prevEditorEmails.filter(
+            (em) => em !== userEmail && nextParticipantEmails.includes(em)
+          );
+          let nextSecEmail = '';
+          let nextSecName = '';
+          let nextEditorEmails: string[] = [];
+
+          if (remainingEditors.length > 0) {
+            nextSecEmail = remainingEditors[0];
+            nextEditorEmails = remainingEditors.slice(1);
+          } else if (nextParticipantEmails.length > 0) {
+            nextSecEmail = nextParticipantEmails[0];
+            nextEditorEmails = [];
+          }
+
+          if (nextSecEmail) {
+            const nextSecParticipant = nextParticipants.find(
+              (p) => normalizeEmail(p?.email) === nextSecEmail
+            );
+            nextSecName = toPersianDigits(
+              String(nextSecParticipant?.name || nextSecEmail)
+            ).slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+
+            if (raw.status !== 'closed') {
+              const reasonLabel =
+                remainingEditors.length > 0
+                  ? `انتقال خودکار نقش دبیر جلسه به اولین ویرایشگر («${nextSecName}») پس از خروج دبیر قبلی`
+                  : `انتقال خودکار نقش دبیر جلسه به «${nextSecName}» پس از خروج دبیر قبلی`;
+              await appendMinutesChangeLog({
+                minutesId: fileId,
+                actionType: 'secretary_transferred',
+                summary: reasonLabel,
+                changes: [reasonLabel],
+                participantEmails: prevParticipantEmails,
+              });
+            }
+          }
+
+          const handoffPatch: Record<string, unknown> = {
+            participantEmails: nextParticipantEmails,
+            participants: nextParticipants,
+            editorEmails: nextEditorEmails,
+            secretaryEmail: nextSecEmail,
+            secretaryName: nextSecName,
+            updatedAt: serverTimestamp(),
+          };
+          if (Array.isArray(raw.commenterEmails)) {
+            handoffPatch.commenterEmails = nextSecEmail
+              ? prevCommenterEmails.filter((em) => em !== nextSecEmail)
+              : [];
+          }
+
+          await commitOfflineAwareWrite(
+            updateDoc(minRef, handoffPatch),
+            OperationType.UPDATE,
+            docPath
+          );
+        } else {
+          // Viewer, Commenter, or Editor leaves: remove ONLY self from access list; all comments, approvals & edits remain intact.
+          const leavePatch: Record<string, unknown> = {
+            participantEmails: nextParticipantEmails,
+            participants: nextParticipants,
+            updatedAt: serverTimestamp(),
+          };
+          if (Array.isArray(raw.editorEmails)) {
+            leavePatch.editorEmails = prevEditorEmails.filter((em) => em !== userEmail);
+          }
+          if (Array.isArray(raw.commenterEmails)) {
+            leavePatch.commenterEmails = prevCommenterEmails.filter((em) => em !== userEmail);
+          }
+          await commitOfflineAwareWrite(
+            updateDoc(minRef, leavePatch),
+            OperationType.UPDATE,
+            docPath
+          );
+        }
       } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, docPath);
+        handleFirestoreError(error, OperationType.UPDATE, docPath);
+      }
+      if (archivedMinutesIds.includes(fileId)) {
+        void deleteDoc(doc(db, 'users', user.uid, 'archivedMinutes', fileId)).catch(() => undefined);
       }
       return;
     }
@@ -1628,6 +3000,45 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     try {
       await commitOfflineAwareWrite(
         deleteDoc(doc(db, 'users', user.uid, 'minutesFiles', fileId)),
+        OperationType.DELETE,
+        docPath
+      );
+      if (archivedMinutesIds.includes(fileId)) {
+        void deleteDoc(doc(db, 'users', user.uid, 'archivedMinutes', fileId)).catch(() => undefined);
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, docPath);
+    }
+  };
+
+  const archiveMinutesFile = async (fileId: string): Promise<void> => {
+    if (!user || !user.emailVerified || !isValidFirestoreId(fileId)) {
+      throw new Error('برای بایگانی صورت‌جلسه، ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const docPath = `users/${user.uid}/archivedMinutes/${fileId}`;
+    try {
+      await commitOfflineAwareWrite(
+        setDoc(doc(db, 'users', user.uid, 'archivedMinutes', fileId), {
+          id: fileId,
+          ownerId: user.uid,
+          archivedAt: serverTimestamp(),
+        }),
+        OperationType.CREATE,
+        docPath
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, docPath);
+    }
+  };
+
+  const unarchiveMinutesFile = async (fileId: string): Promise<void> => {
+    if (!user || !user.emailVerified || !isValidFirestoreId(fileId)) {
+      throw new Error('برای خروج از بایگانی، ابتدا با حساب گوگل خود وارد شوید.');
+    }
+    const docPath = `users/${user.uid}/archivedMinutes/${fileId}`;
+    try {
+      await commitOfflineAwareWrite(
+        deleteDoc(doc(db, 'users', user.uid, 'archivedMinutes', fileId)),
         OperationType.DELETE,
         docPath
       );
@@ -1642,8 +3053,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     const localTarget = sharedFiles.find((f) => f.id === minutesId);
     let liveStatus = localTarget?.status;
-    let liveCreatorUid = localTarget?.creatorUid || '';
-    let liveCreatorName = localTarget?.creatorName || '';
+    let liveSecretaryEmail = localTarget?.secretaryEmail || '';
+    let liveSecretaryName = localTarget?.secretaryName || localTarget?.creatorName || '';
     let liveParticipants = localTarget?.participants || [];
     let liveParticipantEmails = localTarget?.participantEmails || [];
     let liveAttendees = localTarget?.minutesData?.attendees || [];
@@ -1656,8 +3067,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const d = liveDocSnap.data();
       liveStatus = d.status === 'closed' ? 'closed' : 'open';
-      liveCreatorUid = String(d.creatorUid || '');
-      liveCreatorName = String(d.creatorName || '');
+      liveSecretaryEmail =
+        typeof d.secretaryEmail === 'string'
+          ? normalizeEmail(d.secretaryEmail)
+          : normalizeEmail(d.creatorEmail);
+      liveSecretaryName =
+        typeof d.secretaryEmail === 'string'
+          ? String(d.secretaryName || '')
+          : String(d.creatorName || '');
       liveParticipants = Array.isArray(d.participants)
         ? d.participants.map((p: { email?: string; name?: string }) => ({
             email: normalizeEmail(p?.email),
@@ -1679,8 +3096,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (liveStatus === 'closed') {
       throw new Error('این صورت‌جلسه قبلاً بسته شده است.');
     }
-    if (!liveCreatorUid || liveCreatorUid !== user.uid) {
-      throw new Error('بستن و قفل نهایی صورت‌جلسه فقط توسط دبیر جلسه (ایجادکننده) امکان‌پذیر است.');
+    if (!liveSecretaryEmail || liveSecretaryEmail !== userEmail) {
+      throw new Error('بستن و قفل نهایی صورت‌جلسه فقط توسط دبیر فعال جلسه امکان‌پذیر است.');
     }
 
     // Verify at least 2/3 of present attendees (حاضرین و با تأخیر) have approved before allowing close
@@ -1689,7 +3106,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const approvalsSnap = await getDocs(
         query(
           collection(db, 'minutes', minutesId, 'approvals'),
-          where('participantEmails', 'array-contains', userEmail)
+          where('minutesId', '==', minutesId)
         )
       );
       liveApprovals = approvalsSnap.docs.map((d) => {
@@ -1729,7 +3146,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const docPath = `minutes/${minutesId}`;
     const closedByName = toPersianDigits(
-      user.displayName || liveCreatorName || userEmail
+      user.displayName || liveSecretaryName || userEmail
     ).slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
     const closedAtLabel = formatPersianDateTime(Date.now()).slice(
       0,
@@ -1776,6 +3193,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     if (target.status === 'closed') {
       throw new Error('این صورت‌جلسه بسته شده و امکان ثبت نظر جدید وجود ندارد.');
+    }
+    const isSec = isUserSecretaryOfFile(target, user.uid, userEmail);
+    const isEd = (target.editorEmails || []).includes(userEmail);
+    const isCmt = (target.commenterEmails || []).includes(userEmail);
+    const canComment = isSec || isEd || isCmt || !target.hasExplicitCommenterEmails;
+    if (!canComment) {
+      throw new Error('دسترسی شما در این صورت‌جلسه فقط مشاهده‌گر است و امکان ثبت نظر ندارید.');
     }
 
     const cleanText = sanitizeCommentText(text);
@@ -1833,6 +3257,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const localTarget = sharedFiles.find((f) => f.id === minutesId);
     let liveParticipantEmails = localTarget?.participantEmails || [];
     let liveParticipants = localTarget?.participants || [];
+    let liveMinutes: MeetingMinutesData | null = localTarget?.minutesData
+      ? sanitizeMinutesDataForFirestore(localTarget.minutesData)
+      : null;
+    let liveAttendees = liveMinutes?.attendees || [];
+    let liveStatus: 'open' | 'closed' = localTarget?.status || 'open';
 
     try {
       const liveDocSnap = await getDoc(doc(db, 'minutes', minutesId));
@@ -1840,6 +3269,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         throw new Error('ابتدا صورت‌جلسه را ذخیره کنید.');
       }
       const d = liveDocSnap.data();
+      liveStatus = d.status === 'closed' ? 'closed' : 'open';
       liveParticipantEmails = Array.isArray(d.participantEmails)
         ? d.participantEmails.map((em: unknown) => normalizeEmail(em)).filter(Boolean)
         : [];
@@ -1849,6 +3279,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             name: toPersianDigits(String(p?.name || '')),
           }))
         : [];
+      liveMinutes = sanitizeMinutesDataForFirestore(d.minutesData as MeetingMinutesData);
+      liveAttendees = liveMinutes.attendees || [];
     } catch (err) {
       if (!localTarget) {
         handleFirestoreError(err, OperationType.GET, `minutes/${minutesId}`);
@@ -1857,6 +3289,37 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     if (!liveParticipantEmails.includes(userEmail)) {
       throw new Error('شما در فهرست اعضای این صورت‌جلسه قرار ندارید.');
+    }
+
+    const linkedAtt = findLinkedAttendeeForEmail(liveAttendees, userEmail);
+    if (!linkedAtt || !isAttendeePresentOrLate(linkedAtt)) {
+      throw new Error(
+        'فقط حضار جلسه (حاضر یا با تأخیر) که ایمیل آن‌ها به فهرست حضار متصل شده است می‌توانند صورت‌جلسه را تایید کنند.'
+      );
+    }
+
+    // Approving the minutes simultaneously confirms the user's attendance if not yet confirmed (while open)
+    if (linkedAtt.attendanceConfirmed === false && liveStatus === 'open' && liveMinutes) {
+      const confirmedAttendees = liveMinutes.attendees.map((att) =>
+        normalizeEmail(att.email || '') === userEmail
+          ? { ...att, attendanceConfirmed: true }
+          : att
+      );
+      try {
+        await commitOfflineAwareWrite(
+          updateDoc(doc(db, 'minutes', minutesId), {
+            minutesData: {
+              ...liveMinutes,
+              attendees: confirmedAttendees,
+            },
+            updatedAt: serverTimestamp(),
+          }),
+          OperationType.UPDATE,
+          `minutes/${minutesId}`
+        );
+      } catch (confirmErr) {
+        handleFirestoreError(confirmErr, OperationType.UPDATE, `minutes/${minutesId}`);
+      }
     }
 
     const uid = user.uid;
@@ -1874,7 +3337,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const participantMatch = liveParticipants.find((p) => normalizeEmail(p.email) === userEmail);
     const approverName = toPersianDigits(
-      participantMatch?.name || user.displayName || userEmail
+      linkedAtt.name || participantMatch?.name || user.displayName || userEmail
     ).slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
 
     try {
@@ -1952,6 +3415,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         signInWithGoogle,
         logout,
         cloudFiles,
+        archivedMinutesIds,
         filesLoading,
         cloudTemplates,
         templatesLoading,
@@ -1962,11 +3426,27 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         activeComments,
         activeApprovals,
         activeChangeLogs,
+        activeInvites,
         collabLoading,
         saveMinutesFile,
+        duplicateMinutesFile,
         renameMinutesFile,
         deleteMinutesFile,
+        archiveMinutesFile,
+        unarchiveMinutesFile,
         closeSharedMinutes,
+        createMinutesInvite,
+        previewMinutesInvite,
+        revokeMinutesInvite,
+        removeMinutesEditor,
+        setMinutesAllowLinkInvites,
+        inviteMemberByEmail,
+        updateParticipantRole,
+        transferMinutesSecretary,
+        acceptMinutesInvite,
+        confirmMyAttendanceLink,
+        updateMyAttendeeProfile,
+        unlinkMyAttendance,
         addSectionComment,
         deleteSectionComment,
         approveSharedMinutes,

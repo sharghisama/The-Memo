@@ -554,7 +554,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
           });
         }
 
-        const sec = (file.creatorName || md?.secretary || '').trim();
+        const sec = (file.secretaryName || file.creatorName || md?.secretary || '').trim();
         if (sec) {
           entries.push({
             category: 'people',
@@ -1051,7 +1051,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
             status: f.status,
             groupName: f.groupName,
             chairperson: f.chairpersonName || f.minutesData.chairperson,
-            secretary: f.creatorName || f.minutesData.secretary,
+            secretary: f.secretaryName || f.creatorName || f.minutesData.secretary,
             createdAtLabel: f.createdAtLabel,
             closedAtLabel: f.closedAtLabel,
             attendees: (f.minutesData.attendees || []).map(

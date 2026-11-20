@@ -1,19 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkCheck,
   Check,
-  Download,
   FilePlus2,
   FileText,
   FolderKanban,
   LayoutTemplate,
+  Link2,
   Loader2,
   Lock,
   LogIn,
   LogOut,
   Mail,
-  Printer,
   Save,
+  Share2,
   UserCheck,
   Users,
   X,
@@ -27,7 +27,9 @@ import {
   type DocumentCollaborationContext,
   type EditableSectionKey,
 } from './components/DocumentPreview';
+import { ExportPrintMenu } from './components/ExportPrintMenu';
 import { GroupManagementPanel } from './components/GroupManagementPanel';
+import { InviteAttendeeConfirmModal } from './components/InviteAttendeeConfirmModal';
 import { LoadingSpinner } from './components/LoadingSpinner';
 import {
   MeetingMembersPanel,
@@ -35,17 +37,30 @@ import {
 } from './components/MeetingMembersPanel';
 import { SavedFilesPanel } from './components/SavedFilesPanel';
 import { SavedTemplatesPanel } from './components/SavedTemplatesPanel';
+import { ShareMinutesModal } from './components/ShareMinutesModal';
+import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 import {
   DEFAULT_TEMPLATE_CONFIG,
   LAYOUT_PRESETS,
   SAMPLE_MINUTES_DATA,
 } from './data/presets';
-import { useFirebase } from './firebase/FirebaseProvider';
+import { type InvitePreviewInfo, useFirebase } from './firebase/FirebaseProvider';
 import { formatFirebaseUserMessage } from './firebase/errors';
-import { normalizeEmail } from './firebase/schemas';
+import {
+  findLinkedAttendeeForEmail,
+  getAttendanceStatusChangedEmails,
+  isUserSecretaryOfFile,
+  isValidFirestoreId,
+  isValidInviteToken,
+  normalizeEmail,
+  sanitizeMinutesDataForFirestore,
+  sanitizeTemplateConfigForFirestore,
+} from './firebase/schemas';
 import type {
+  InviteRole,
   MeetingGroup,
   MeetingMinutesData,
+  MinutesInvite,
   SavedMinutesFile,
   SavedTemplateProfile,
   TemplateConfig,
@@ -53,7 +68,9 @@ import type {
 import { exportMinutesToDocx } from './utils/docxExporter';
 import { exportMinutesToPdf } from './utils/pdfExporter';
 import {
+  buildAttendeeConfirmationEmailContent,
   buildClosedMinutesEmailContent,
+  buildDirectInviteEmailContent,
   buildOpenedMinutesEmailContent,
 } from './utils/gmailSender';
 import {
@@ -66,11 +83,18 @@ type WorkspaceTab = 'content' | 'members' | 'design' | 'files' | 'groups' | 'ana
 type AuthStatus = 'checking' | 'signing-in' | 'authenticated' | 'unauthenticated';
 
 interface PendingEmailNotice {
-  type: 'opened' | 'closed';
+  type: 'opened' | 'closed' | 'attendee_confirm';
   title: string;
   recipients: string[];
   subject: string;
   htmlBody: string;
+}
+
+interface PendingNavigationAction {
+  sectionLabel: string;
+  customMessage?: string;
+  forcePromptIfDirty?: boolean;
+  action: () => void;
 }
 
 const STORAGE_KEYS = {
@@ -137,6 +161,36 @@ function normalizeConfig(cfg: TemplateConfig): TemplateConfig {
   return normalizeTemplateDigits({ ...cfg, sections: updatedDecisions });
 }
 
+function serializeDocumentSnapshot(
+  data: MeetingMinutesData,
+  config: TemplateConfig,
+  collab: MinutesCollabSettings
+): string {
+  const cleanMinutes = sanitizeMinutesDataForFirestore(data);
+  const cleanTemplate = sanitizeTemplateConfigForFirestore(normalizeConfig(config));
+  const normalizedParticipants = Array.isArray(collab.participants)
+    ? collab.participants
+        .map((p) => ({
+          email: normalizeEmail(p.email || ''),
+          name: toPersianDigits((p.name || '').trim()),
+        }))
+        .filter((p) => p.email)
+        .sort((a, b) => a.email.localeCompare(b.email))
+    : [];
+
+  return JSON.stringify({
+    minutes: cleanMinutes,
+    template: cleanTemplate,
+    collab: {
+      groupId: (collab.groupId || '').trim(),
+      groupName: toPersianDigits((collab.groupName || '').trim()),
+      chairpersonEmail: normalizeEmail(collab.chairpersonEmail || ''),
+      chairpersonName: toPersianDigits((collab.chairpersonName || '').trim()),
+      participants: normalizedParticipants,
+    },
+  });
+}
+
 export default function App() {
   const {
     user,
@@ -150,6 +204,7 @@ export default function App() {
     signInWithGoogle,
     logout,
     cloudFiles,
+    archivedMinutesIds,
     filesLoading,
     cloudTemplates,
     groups,
@@ -158,11 +213,26 @@ export default function App() {
     activeComments,
     activeApprovals,
     activeChangeLogs,
+    activeInvites,
     collabLoading,
     saveMinutesFile,
+    duplicateMinutesFile,
     renameMinutesFile,
     deleteMinutesFile,
+    archiveMinutesFile,
+    unarchiveMinutesFile,
     closeSharedMinutes,
+    createMinutesInvite,
+    previewMinutesInvite,
+    revokeMinutesInvite,
+    setMinutesAllowLinkInvites,
+    inviteMemberByEmail,
+    updateParticipantRole,
+    transferMinutesSecretary,
+    acceptMinutesInvite,
+    confirmMyAttendanceLink,
+    updateMyAttendeeProfile,
+    unlinkMyAttendance,
     addSectionComment,
     deleteSectionComment,
     approveSharedMinutes,
@@ -176,7 +246,27 @@ export default function App() {
     deleteCloudTemplate,
   } = useFirebase();
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('content');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => {
+    if (typeof window === 'undefined') return 'content';
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlInvite = params.get('invite')?.trim() || '';
+      const urlMinutes = params.get('minutes')?.trim() || '';
+      const storedInvite = sessionStorage.getItem('sooratjalase_pending_invite')?.trim() || '';
+      const storedMinutes = sessionStorage.getItem('sooratjalase_pending_minutes')?.trim() || '';
+      if (
+        (urlInvite && isValidInviteToken(urlInvite)) ||
+        (urlMinutes && isValidFirestoreId(urlMinutes)) ||
+        (storedInvite && isValidInviteToken(storedInvite)) ||
+        (storedMinutes && isValidFirestoreId(storedMinutes))
+      ) {
+        return 'files';
+      }
+    } catch {
+      // Ignore storage/URL issues
+    }
+    return 'content';
+  });
   const [minutesData, setMinutesData] = useState<MeetingMinutesData>(() => {
     const stored = readStored(STORAGE_KEYS.data, SAMPLE_MINUTES_DATA);
     return normalizeMeetingMinutesDigits({
@@ -203,6 +293,20 @@ export default function App() {
     readStored<string | null>(STORAGE_KEYS.activeFileId, null)
   );
   const [draftCollab, setDraftCollab] = useState<MinutesCollabSettings>(EMPTY_COLLAB);
+  const [savedSnapshot, setSavedSnapshot] = useState<string>(() =>
+    serializeDocumentSnapshot(minutesData, templateConfig, EMPTY_COLLAB)
+  );
+  const [dismissedPromptSnapshot, setDismissedPromptSnapshot] = useState<string | null>(null);
+  const [pendingNavigation, setPendingNavigation] = useState<PendingNavigationAction | null>(null);
+  const syncedActiveFileIdRef = useRef<string | null>(null);
+  const latestMinutesRef = useRef<MeetingMinutesData>(minutesData);
+  const latestTemplateRef = useRef<TemplateConfig>(templateConfig);
+  const latestCollabRef = useRef<MinutesCollabSettings>(draftCollab);
+  const latestSavedSnapshotRef = useRef<string>(savedSnapshot);
+  latestMinutesRef.current = minutesData;
+  latestTemplateRef.current = templateConfig;
+  latestCollabRef.current = draftCollab;
+  latestSavedSnapshotRef.current = savedSnapshot;
   const [zoom, setZoom] = useState<number>(0.88);
   const [panelWidth, setPanelWidth] = useState<number>(480);
   const [externalJumpRequest, setExternalJumpRequest] = useState<{
@@ -214,9 +318,13 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [filesTabNonce, setFilesTabNonce] = useState<number>(0);
+  const [filesDefaultStatusFilter, setFilesDefaultStatusFilter] = useState<'all' | 'open' | 'closed'>('open');
+  const [filesDefaultArchiveMode, setFilesDefaultArchiveMode] = useState<boolean>(false);
   const [isDesktopLayout, setIsDesktopLayout] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true
   );
+  const livePreviewCanvasRef = useRef<HTMLElement | null>(null);
+  const livePreviewScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const mql = window.matchMedia('(min-width: 1024px)');
@@ -267,6 +375,54 @@ export default function App() {
     authReady ? (user ? 'authenticated' : 'unauthenticated') : 'checking'
   );
   const [authCheckSlow, setAuthCheckSlow] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
+  const [pendingOpenFileId, setPendingOpenFileId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlMinutesId = params.get('minutes')?.trim() || '';
+      if (urlMinutesId && isValidFirestoreId(urlMinutesId)) {
+        sessionStorage.setItem('sooratjalase_pending_minutes', urlMinutesId);
+        if (params.get('confirmAttendee') === '1') {
+          sessionStorage.setItem('sooratjalase_pending_confirm_attendee', '1');
+        }
+        return urlMinutesId;
+      }
+      const storedId = sessionStorage.getItem('sooratjalase_pending_minutes')?.trim() || '';
+      if (storedId && isValidFirestoreId(storedId)) {
+        return storedId;
+      }
+    } catch {
+      // Ignore storage access issues
+    }
+    return null;
+  });
+  const [pendingOpenTarget, setPendingOpenTarget] = useState<'invite-preview' | 'editor'>(
+    'invite-preview'
+  );
+  const [joiningInvite, setJoiningInvite] = useState(false);
+  const [pendingAttendeeInvitePreview, setPendingAttendeeInvitePreview] =
+    useState<InvitePreviewInfo | null>(null);
+  const [confirmingAttendeeInvite, setConfirmingAttendeeInvite] = useState(false);
+  const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const urlToken = new URLSearchParams(window.location.search).get('invite')?.trim() || '';
+      if (urlToken && isValidInviteToken(urlToken)) {
+        sessionStorage.setItem('sooratjalase_pending_invite', urlToken);
+        return urlToken;
+      }
+      const storedToken = sessionStorage.getItem('sooratjalase_pending_invite')?.trim() || '';
+      if (storedToken && isValidInviteToken(storedToken)) {
+        return storedToken;
+      }
+    } catch {
+      // Ignore storage access issues
+    }
+    return null;
+  });
+  const processingInviteRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!authReady) {
@@ -304,9 +460,351 @@ export default function App() {
   const activeIsShared = activeFile?.source === 'shared';
   const activeIsClosed = activeFile?.status === 'closed';
   const activeIsCreator = Boolean(
-    !activeFile || activeFile.source === 'personal' || activeFile.creatorUid === user?.uid
+    !activeFile ||
+      activeFile.source === 'personal' ||
+      isUserSecretaryOfFile(activeFile, user?.uid || '', userEmail)
   );
-  const activeCanEdit = !activeIsClosed && (!activeFile || activeIsCreator);
+  const activeIsEditor = Boolean(
+    activeFile &&
+      activeFile.source === 'shared' &&
+      !activeIsCreator &&
+      userEmail &&
+      (activeFile.editorEmails || []).includes(userEmail)
+  );
+  const activeIsCommenter = Boolean(
+    activeFile &&
+      activeFile.source === 'shared' &&
+      !activeIsCreator &&
+      !activeIsEditor &&
+      userEmail &&
+      (activeFile.commenterEmails || []).includes(userEmail)
+  );
+  const activeCanComment = Boolean(
+    activeIsCreator ||
+      activeIsEditor ||
+      activeIsCommenter ||
+      !activeFile?.hasExplicitCommenterEmails
+  );
+  const activeCanEdit = !activeIsClosed && (!activeFile || activeIsCreator || activeIsEditor);
+  const canSaveCurrentDocument = Boolean(user && (!activeFile || activeCanEdit));
+
+  const currentSnapshot = useMemo(
+    () => serializeDocumentSnapshot(minutesData, templateConfig, draftCollab),
+    [minutesData, templateConfig, draftCollab]
+  );
+  const hasUnsavedChanges = canSaveCurrentDocument && currentSnapshot !== savedSnapshot;
+
+  const markSnapshotClean = (
+    data: MeetingMinutesData,
+    config: TemplateConfig,
+    collab: MinutesCollabSettings
+  ) => {
+    setSavedSnapshot(serializeDocumentSnapshot(data, config, collab));
+    setDismissedPromptSnapshot(null);
+  };
+
+  const guardLeaveEditor = (
+    action: () => void,
+    options?: { forcePromptIfDirty?: boolean; customMessage?: string }
+  ) => {
+    const isProtectedSection = activeTab === 'content' || activeTab === 'members';
+    const shouldPrompt =
+      hasUnsavedChanges &&
+      (options?.forcePromptIfDirty
+        ? true
+        : isProtectedSection && currentSnapshot !== dismissedPromptSnapshot);
+
+    if (!shouldPrompt) {
+      action();
+      return;
+    }
+
+    const sectionLabel = activeTab === 'members' ? 'اعضای جلسه' : 'محتوای صورت‌جلسه';
+    setPendingNavigation({
+      sectionLabel,
+      customMessage: options?.customMessage,
+      forcePromptIfDirty: options?.forcePromptIfDirty,
+      action,
+    });
+  };
+
+  const clearInviteFromUrlAndStorage = () => {
+    try {
+      sessionStorage.removeItem('sooratjalase_pending_invite');
+    } catch {
+      // Ignore
+    }
+    try {
+      const cleanUrl = new URL(window.location.href);
+      if (cleanUrl.searchParams.has('invite')) {
+        cleanUrl.searchParams.delete('invite');
+        window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  const finalizeAcceptInviteResult = (result: Awaited<ReturnType<typeof acceptMinutesInvite>>) => {
+    clearInviteFromUrlAndStorage();
+    setPendingInviteToken(null);
+    setPendingAttendeeInvitePreview(null);
+    setPendingOpenTarget('invite-preview');
+    setPendingOpenFileId(result.minutesId);
+
+    const titleDisplay = toPersianDigits(result.minutesTitle || 'صورت‌جلسه');
+    const roleLabel =
+      result.role === 'editor'
+        ? 'امکان ویرایش'
+        : result.role === 'commenter'
+          ? 'امکان ثبت نظر'
+          : 'مشاهده‌گر';
+
+    if (result.alreadySecretary) {
+      setInfoBanner(`صورت‌جلسه «${titleDisplay}» باز شد (شما دبیر این صورت‌جلسه هستید).`);
+    } else if (result.upgradedToEditor) {
+      setInfoBanner(
+        `دسترسی شما به «امکان ویرایش» برای صورت‌جلسه «${titleDisplay}» ارتقا یافت${
+          result.joinedAsAttendee ? ' و حضور شما در فهرست حضار ثبت شد.' : '.'
+        }`
+      );
+    } else if (result.upgradedToCommenter) {
+      setInfoBanner(
+        `دسترسی شما به «امکان ثبت نظر» برای صورت‌جلسه «${titleDisplay}» ارتقا یافت${
+          result.joinedAsAttendee ? ' و حضور شما در فهرست حضار ثبت شد.' : '.'
+        }`
+      );
+    } else if (result.alreadyMember) {
+      setInfoBanner(
+        result.joinedAsAttendee
+          ? `صورت‌جلسه «${titleDisplay}» باز شد و حضور شما در فهرست حضار ثبت و تایید گردید.`
+          : `صورت‌جلسه «${titleDisplay}» برای شما باز شد.`
+      );
+    } else if (result.joinedAsAttendee) {
+      setInfoBanner(
+        `با دسترسی «${roleLabel}» و نقش «حضار جلسه» به صورت‌جلسه «${titleDisplay}» پیوستید. می‌توانید نام و سمت خود را ویرایش کرده و صورت‌جلسه را تایید و امضا کنید.`
+      );
+    } else {
+      setInfoBanner(
+        `با دسترسی «${roleLabel}» به صورت‌جلسه «${titleDisplay}» پیوستید (بدون نقش حضار).`
+      );
+    }
+  };
+
+  // Process shareable invite link (?invite=<token>) once user is authenticated
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified || !pendingInviteToken) return;
+    if (processingInviteRef.current === pendingInviteToken) return;
+
+    const tokenToProcess = pendingInviteToken;
+    processingInviteRef.current = tokenToProcess;
+    setJoiningInvite(true);
+    setBannerError(null);
+
+    void (async () => {
+      try {
+        const preview = await previewMinutesInvite(tokenToProcess);
+        if (preview.allowLinkInvites === false && !preview.alreadyMember) {
+          clearInviteFromUrlAndStorage();
+          setPendingInviteToken(null);
+          setBannerError(
+            'دعوت از طریق لینک برای این صورت‌جلسه توسط دبیر غیرفعال شده است. لطفاً درخواست دعوت مستقیم با ایمیل بدهید.'
+          );
+          return;
+        }
+        if (
+          preview.isAttendee &&
+          !preview.alreadySecretary &&
+          !preview.alreadyConfirmedAttendee &&
+          !preview.isClosed
+        ) {
+          setPendingAttendeeInvitePreview(preview);
+          return;
+        }
+        const result = await acceptMinutesInvite(tokenToProcess, { acceptAsAttendee: false });
+        finalizeAcceptInviteResult(result);
+      } catch (err) {
+        clearInviteFromUrlAndStorage();
+        setPendingInviteToken(null);
+        setBannerError(formatFirebaseUserMessage(err));
+      } finally {
+        setJoiningInvite(false);
+        processingInviteRef.current = null;
+      }
+    })();
+  }, [authReady, user, pendingInviteToken, previewMinutesInvite, acceptMinutesInvite]);
+
+  const handleConfirmAttendeeInviteDecision = async (acceptAsAttendee: boolean) => {
+    if (!pendingAttendeeInvitePreview) return;
+    setConfirmingAttendeeInvite(true);
+    setBannerError(null);
+    try {
+      const result = await acceptMinutesInvite(pendingAttendeeInvitePreview.token, {
+        acceptAsAttendee,
+      });
+      finalizeAcceptInviteResult(result);
+    } catch (err) {
+      clearInviteFromUrlAndStorage();
+      setPendingInviteToken(null);
+      setPendingAttendeeInvitePreview(null);
+      setBannerError(formatFirebaseUserMessage(err));
+    } finally {
+      setConfirmingAttendeeInvite(false);
+    }
+  };
+
+  const handleCancelAttendeeInvite = () => {
+    clearInviteFromUrlAndStorage();
+    setPendingInviteToken(null);
+    setPendingAttendeeInvitePreview(null);
+  };
+
+  // Auto-open a newly joined, duplicated, or deep-linked (?minutes=<id>) cloud minutes
+  useEffect(() => {
+    if (!pendingOpenFileId) return;
+    const found = cloudFiles.find((f) => f.id === pendingOpenFileId);
+    if (!found) return;
+
+    const nextMinutes = normalizeMeetingMinutesDigits(found.minutesData);
+    const nextTemplate = normalizeConfig(found.templateConfig);
+    const nextCollab: MinutesCollabSettings = {
+      groupId: found.groupId,
+      groupName: found.groupName,
+      chairpersonEmail: found.chairpersonEmail,
+      chairpersonName: found.chairpersonName,
+      participants: found.participants,
+    };
+    setMinutesData(nextMinutes);
+    setTemplateConfig(nextTemplate);
+    setActiveFileId(found.id);
+    setDraftCollab(nextCollab);
+    syncedActiveFileIdRef.current = found.id;
+    setSavedSnapshot(serializeDocumentSnapshot(nextMinutes, nextTemplate, nextCollab));
+    setDismissedPromptSnapshot(null);
+
+    let wantsConfirm = false;
+    try {
+      sessionStorage.removeItem('sooratjalase_pending_minutes');
+      if (sessionStorage.getItem('sooratjalase_pending_confirm_attendee') === '1') {
+        wantsConfirm = true;
+      }
+      sessionStorage.removeItem('sooratjalase_pending_confirm_attendee');
+      const cleanUrl = new URL(window.location.href);
+      if (cleanUrl.searchParams.get('confirmAttendee') === '1') {
+        wantsConfirm = true;
+      }
+      if (cleanUrl.searchParams.has('minutes') || cleanUrl.searchParams.has('confirmAttendee')) {
+        cleanUrl.searchParams.delete('minutes');
+        cleanUrl.searchParams.delete('confirmAttendee');
+        window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      }
+    } catch {
+      // Ignore storage/URL errors
+    }
+
+    if (user?.uid) {
+      try {
+        localStorage.setItem(`sooratjalase_first_invite_routed_${user.uid}`, '1');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
+    if (pendingOpenTarget === 'editor') {
+      setActiveTab('content');
+    } else {
+      const isArchived = archivedMinutesIds.includes(found.id);
+      const isClosed = found.status === 'closed';
+      setFilesDefaultArchiveMode(isArchived);
+      setFilesDefaultStatusFilter(isClosed ? 'all' : 'open');
+      setFilesTabNonce((n) => n + 1);
+      setActiveTab('files');
+
+      const titleDisplay = toPersianDigits(found.title || found.fileName || 'صورت‌جلسه');
+      if (wantsConfirm) {
+        setInfoBanner(
+          `صورت‌جلسه «${titleDisplay}» در پیش‌نمایش زنده باز شد. لطفاً در کادر تایید حضور پایین پیش‌نمایش، حضور خود را تایید کنید.`
+        );
+      } else {
+        setInfoBanner((prev) =>
+          prev || `صورت‌جلسه «${titleDisplay}» در مدیریت صورت‌جلسات و پیش‌نمایش زنده برای شما باز شد.`
+        );
+      }
+
+      window.setTimeout(() => {
+        if (!window.matchMedia('(min-width: 1024px)').matches) {
+          scrollToLivePreviewFast();
+        } else {
+          livePreviewScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      }, 90);
+    }
+
+    setPendingOpenFileId(null);
+  }, [pendingOpenFileId, pendingOpenTarget, cloudFiles, archivedMinutesIds, user?.uid]);
+
+  // First-entry auto-routing for users invited via email who open the app URL directly
+  useEffect(() => {
+    if (
+      !authReady ||
+      !user ||
+      !user.emailVerified ||
+      filesLoading ||
+      pendingInviteToken ||
+      pendingOpenFileId
+    ) {
+      return;
+    }
+    if (cloudFiles.length === 0) return;
+
+    const routedKey = `sooratjalase_first_invite_routed_${user.uid}`;
+    let alreadyRouted = false;
+    try {
+      alreadyRouted = localStorage.getItem(routedKey) === '1';
+    } catch {
+      alreadyRouted = true;
+    }
+    if (alreadyRouted) return;
+
+    try {
+      localStorage.setItem(routedKey, '1');
+    } catch {
+      // Ignore storage errors
+    }
+
+    const hasValidActiveFile = Boolean(
+      activeFileId && cloudFiles.some((f) => f.id === activeFileId)
+    );
+    if (hasValidActiveFile) return;
+
+    const invitedSharedFiles = cloudFiles.filter(
+      (f) =>
+        f.source === 'shared' &&
+        !archivedMinutesIds.includes(f.id) &&
+        !isUserSecretaryOfFile(f, user.uid, userEmail)
+    );
+    if (invitedSharedFiles.length === 0) return;
+
+    const hasOwnCreatedFiles = cloudFiles.some(
+      (f) => f.source === 'personal' || isUserSecretaryOfFile(f, user.uid, userEmail)
+    );
+    const newestFileIsInvited = invitedSharedFiles[0].id === cloudFiles[0].id;
+    if (hasOwnCreatedFiles && !newestFileIsInvited) return;
+
+    const targetFile = invitedSharedFiles[0];
+    setPendingOpenTarget('invite-preview');
+    setPendingOpenFileId(targetFile.id);
+  }, [
+    authReady,
+    user,
+    userEmail,
+    filesLoading,
+    pendingInviteToken,
+    pendingOpenFileId,
+    cloudFiles,
+    activeFileId,
+    archivedMinutesIds,
+  ]);
 
   useEffect(() => {
     try {
@@ -341,27 +839,82 @@ export default function App() {
   }, [activeFileId]);
 
   useEffect(() => {
-    if (user && activeFileId && !filesLoading) {
+    if (user && activeFileId && !filesLoading && !pendingOpenFileId) {
       const match = cloudFiles.find((f) => f.id === activeFileId);
       if (!match && cloudFiles.length > 0) {
         setActiveFileId(null);
       }
     }
-  }, [user, cloudFiles, activeFileId, filesLoading]);
+  }, [user, cloudFiles, activeFileId, filesLoading, pendingOpenFileId]);
 
   // Keep real-time collaboration listeners synced with active shared minutes
   useEffect(() => {
     if (activeFile && activeFile.source === 'shared') {
       setActiveCollabMinutesId(activeFile.id);
-      setDraftCollab({
+      const nextCollab: MinutesCollabSettings = {
         groupId: activeFile.groupId,
         groupName: activeFile.groupName,
         chairpersonEmail: activeFile.chairpersonEmail,
         chairpersonName: activeFile.chairpersonName,
         participants: activeFile.participants,
-      });
+      };
+      setDraftCollab(nextCollab);
+
+      const fileMinutes = normalizeMeetingMinutesDigits(activeFile.minutesData);
+      const fileTemplate = normalizeConfig(activeFile.templateConfig);
+      const isInitialHydration = syncedActiveFileIdRef.current !== activeFile.id;
+
+      if (isInitialHydration) {
+        syncedActiveFileIdRef.current = activeFile.id;
+        setSavedSnapshot(serializeDocumentSnapshot(fileMinutes, fileTemplate, nextCollab));
+        setDismissedPromptSnapshot(null);
+      } else {
+        const localMinutesKey = JSON.stringify(
+          sanitizeMinutesDataForFirestore(latestMinutesRef.current)
+        );
+        const cloudMinutesKey = JSON.stringify(sanitizeMinutesDataForFirestore(fileMinutes));
+        const localTemplateKey = JSON.stringify(
+          sanitizeTemplateConfigForFirestore(normalizeConfig(latestTemplateRef.current))
+        );
+        const cloudTemplateKey = JSON.stringify(
+          sanitizeTemplateConfigForFirestore(fileTemplate)
+        );
+        const currentLocalSnapshot = serializeDocumentSnapshot(
+          latestMinutesRef.current,
+          latestTemplateRef.current,
+          latestCollabRef.current
+        );
+        const isLocallyClean = currentLocalSnapshot === latestSavedSnapshotRef.current;
+
+        if (localMinutesKey === cloudMinutesKey && localTemplateKey === cloudTemplateKey) {
+          setSavedSnapshot(
+            serializeDocumentSnapshot(
+              latestMinutesRef.current,
+              latestTemplateRef.current,
+              nextCollab
+            )
+          );
+        } else if (!canSaveCurrentDocument || isLocallyClean) {
+          // Sync live Firestore updates (e.g. attendee confirmation, self-edit name/role, unlink, or direct email invite)
+          setMinutesData(fileMinutes);
+          setTemplateConfig(fileTemplate);
+          setSavedSnapshot(serializeDocumentSnapshot(fileMinutes, fileTemplate, nextCollab));
+        }
+      }
+    } else if (activeFile && activeFile.source === 'personal') {
+      setActiveCollabMinutesId(null);
+      if (syncedActiveFileIdRef.current !== activeFile.id) {
+        syncedActiveFileIdRef.current = activeFile.id;
+        const fileMinutes = normalizeMeetingMinutesDigits(activeFile.minutesData);
+        const fileTemplate = normalizeConfig(activeFile.templateConfig);
+        setSavedSnapshot(
+          serializeDocumentSnapshot(fileMinutes, fileTemplate, latestCollabRef.current)
+        );
+        setDismissedPromptSnapshot(null);
+      }
     } else {
       setActiveCollabMinutesId(null);
+      syncedActiveFileIdRef.current = null;
     }
   }, [activeFile, setActiveCollabMinutesId]);
 
@@ -407,6 +960,8 @@ export default function App() {
             participants: draftCollab.participants,
           });
           setActiveFileId(savedId);
+          syncedActiveFileIdRef.current = savedId;
+          markSnapshotClean(minutesData, templateConfig, draftCollab);
         } catch (cloudErr) {
           setBannerError(formatFirebaseUserMessage(cloudErr));
         }
@@ -449,6 +1004,8 @@ export default function App() {
             participants: draftCollab.participants,
           });
           setActiveFileId(savedId);
+          syncedActiveFileIdRef.current = savedId;
+          markSnapshotClean(minutesData, templateConfig, draftCollab);
         } catch (cloudErr) {
           setBannerError(formatFirebaseUserMessage(cloudErr));
         }
@@ -466,24 +1023,24 @@ export default function App() {
     customFileName?: string,
     forceNew = false,
     rethrow = false
-  ) => {
+  ): Promise<boolean> => {
     if (!authReady || isSigningIn) {
       const waitMsg = 'لطفاً تا تکمیل بررسی وضعیت احراز هویت صبر کنید.';
       setBannerError(waitMsg);
       if (rethrow) throw new Error(waitMsg);
-      return;
+      return false;
     }
     if (!user) {
       await handleSignIn();
-      return;
+      return false;
     }
     if (!forceNew && activeFile && !activeCanEdit) {
       const errMsg = activeIsClosed
         ? 'این صورت‌جلسه بسته شده و قابل ذخیره تغییرات نیست.'
-        : 'فقط دبیر (ایجادکننده صورت‌جلسه) مجاز به ذخیره تغییرات است.';
+        : 'فقط دبیر و ویرایشگران جلسه مجاز به ذخیره تغییرات هستند.';
       setBannerError(errMsg);
       if (rethrow) throw new Error(errMsg);
-      return;
+      return false;
     }
 
     setIsSavingCloud(true);
@@ -511,6 +1068,8 @@ export default function App() {
         forceShared: forceNew,
       });
       setActiveFileId(savedId);
+      syncedActiveFileIdRef.current = savedId;
+      markSnapshotClean(minutesData, templateConfig, draftCollab);
       setJustSavedCloud(true);
       setTimeout(() => setJustSavedCloud(false), 1800);
 
@@ -533,6 +1092,13 @@ export default function App() {
         : otherParticipants.filter((em) => !existingOtherSet.has(em));
 
       if (recipientsToNotify.length > 0) {
+        const openUrl = (() => {
+          const url = new URL(window.location.href);
+          url.search = '';
+          url.hash = '';
+          url.searchParams.set('minutes', savedId);
+          return url.toString();
+        })();
         const { subject, htmlBody } = buildOpenedMinutesEmailContent({
           title: minutesData.title,
           fileName: resolvedFileName,
@@ -542,6 +1108,7 @@ export default function App() {
           creatorName: toPersianDigits(user.displayName || userEmail || 'دبیر جلسه'),
           agendaItems: minutesData.agendaItems || [],
           summary: minutesData.summary || '',
+          openUrl,
         });
         setEmailSendStatus('idle');
         setEmailSendError(null);
@@ -552,12 +1119,77 @@ export default function App() {
           subject,
           htmlBody,
         });
+      } else if (existingMatch?.source === 'shared') {
+        // Detect members who were newly linked to an attendee row OR whose attendance status was changed by the Secretary
+        const prevLinkedEmails = new Set(
+          (existingMatch.minutesData.attendees || [])
+            .map((a) => normalizeEmail(a.email || ''))
+            .filter(Boolean)
+        );
+        const statusChangedEmailSet = new Set(
+          getAttendanceStatusChangedEmails(
+            existingMatch.minutesData.attendees,
+            minutesData.attendees
+          )
+        );
+        const newlyLinkedAttendees = (minutesData.attendees || []).filter((att) => {
+          const em = normalizeEmail(att.email || '');
+          return (
+            Boolean(em) &&
+            em !== userEmail &&
+            ((att.attendanceConfirmed === false && !prevLinkedEmails.has(em)) ||
+              statusChangedEmailSet.has(em))
+          );
+        });
+        if (newlyLinkedAttendees.length > 0) {
+          const firstAtt = newlyLinkedAttendees[0];
+          const confirmUrl = (() => {
+            const url = new URL(window.location.href);
+            url.search = '';
+            url.hash = '';
+            url.searchParams.set('minutes', savedId);
+            url.searchParams.set('confirmAttendee', '1');
+            return url.toString();
+          })();
+          const statusLabel =
+            firstAtt.status === 'absent' || (!firstAtt.status && firstAtt.present === false)
+              ? 'غایب'
+              : firstAtt.status === 'late'
+                ? 'با تأخیر'
+                : 'حاضر';
+          const { subject, htmlBody } = buildAttendeeConfirmationEmailContent({
+            title: minutesData.title,
+            fileName: resolvedFileName,
+            meetingDate: minutesData.date,
+            secretaryName: toPersianDigits(user.displayName || userEmail || 'دبیر جلسه'),
+            attendeeName:
+              newlyLinkedAttendees.length === 1
+                ? firstAtt.name || normalizeEmail(firstAtt.email || '')
+                : 'عضو فهرست حضار جلسه',
+            attendeeRole: newlyLinkedAttendees.length === 1 ? firstAtt.role || '' : '',
+            attendanceStatusLabel: statusLabel,
+            confirmUrl,
+          });
+          setEmailSendStatus('idle');
+          setEmailSendError(null);
+          setPendingEmailNotice({
+            type: 'attendee_confirm',
+            title: toPersianDigits(minutesData.title || resolvedFileName),
+            recipients: newlyLinkedAttendees
+              .map((a) => normalizeEmail(a.email || ''))
+              .filter(Boolean),
+            subject,
+            htmlBody,
+          });
+        }
       }
+      return true;
     } catch (err) {
       setBannerError(formatFirebaseUserMessage(err));
       if (rethrow) {
         throw err;
       }
+      return false;
     } finally {
       setIsSavingCloud(false);
     }
@@ -762,90 +1394,333 @@ export default function App() {
     printWin.document.close();
   };
 
-  const handleOpenCloudFile = (file: SavedMinutesFile) => {
-    setMinutesData(normalizeMeetingMinutesDigits(file.minutesData));
-    setTemplateConfig(normalizeConfig(file.templateConfig));
-    setActiveFileId(file.id);
-    setDraftCollab({
+  const scrollToLivePreviewFast = () => {
+    if (typeof window === 'undefined') return;
+    const targetEl = livePreviewCanvasRef.current;
+    if (!targetEl) return;
+
+    const prefersReducedMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const startY = window.scrollY;
+    const targetY = Math.max(0, startY + targetEl.getBoundingClientRect().top - 8);
+    const delta = targetY - startY;
+
+    if (prefersReducedMotion || Math.abs(delta) < 12) {
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+      return;
+    }
+
+    const durationMs = 200;
+    const startTime = performance.now();
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - startTime) / durationMs);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      window.scrollTo(0, startY + delta * eased);
+      if (progress < 1) {
+        window.requestAnimationFrame(step);
+      }
+    };
+    window.requestAnimationFrame(step);
+  };
+
+  const handlePreviewCloudFile = (file: SavedMinutesFile) => {
+    const nextMinutes = normalizeMeetingMinutesDigits(file.minutesData);
+    const nextTemplate = normalizeConfig(file.templateConfig);
+    const nextCollab: MinutesCollabSettings = {
       groupId: file.groupId,
       groupName: file.groupName,
       chairpersonEmail: file.chairpersonEmail,
       chairpersonName: file.chairpersonName,
       participants: file.participants,
-    });
+    };
+    setMinutesData(nextMinutes);
+    setTemplateConfig(nextTemplate);
+    setActiveFileId(file.id);
+    setDraftCollab(nextCollab);
+    syncedActiveFileIdRef.current = file.id;
+    markSnapshotClean(nextMinutes, nextTemplate, nextCollab);
+
+    if (!isDesktopLayout) {
+      window.requestAnimationFrame(() => {
+        scrollToLivePreviewFast();
+      });
+    }
+  };
+
+  const handleOpenCloudFile = (file: SavedMinutesFile) => {
+    const nextMinutes = normalizeMeetingMinutesDigits(file.minutesData);
+    const nextTemplate = normalizeConfig(file.templateConfig);
+    const nextCollab: MinutesCollabSettings = {
+      groupId: file.groupId,
+      groupName: file.groupName,
+      chairpersonEmail: file.chairpersonEmail,
+      chairpersonName: file.chairpersonName,
+      participants: file.participants,
+    };
+    setMinutesData(nextMinutes);
+    setTemplateConfig(nextTemplate);
+    setActiveFileId(file.id);
+    setDraftCollab(nextCollab);
+    syncedActiveFileIdRef.current = file.id;
+    markSnapshotClean(nextMinutes, nextTemplate, nextCollab);
     setActiveTab('content');
   };
 
-  const handleDownloadSavedFileWord = async (file: SavedMinutesFile) => {
-    const approvalsForDoc =
-      file.id === activeFileId && file.source === 'shared' ? activeApprovals : undefined;
-    const blob = await exportMinutesToDocx(file.minutesData, file.templateConfig, approvalsForDoc);
-    triggerDownloadBlob(blob, file.fileName || file.title, 'docx');
-
-    const canEditTarget =
-      file.status !== 'closed' &&
-      (file.source === 'personal' || file.creatorUid === user?.uid);
-
-    if (authReady && !isSigningIn && user && user.emailVerified && canEditTarget) {
-      try {
-        await saveMinutesFile({
-          existingFileId: file.id,
-          fileName: file.fileName,
-          minutesData: file.minutesData,
-          templateConfig: file.templateConfig,
-          exported: true,
-          groupId: file.groupId,
-          groupName: file.groupName,
-          chairpersonEmail: file.chairpersonEmail,
-          chairpersonName: file.chairpersonName,
-          participants: file.participants,
-        });
-      } catch (cloudErr) {
-        setBannerError(formatFirebaseUserMessage(cloudErr));
-      }
-    }
-  };
-
-  const handleDownloadSavedFilePdf = async (file: SavedMinutesFile) => {
-    const approvalsForDoc =
-      file.id === activeFileId && file.source === 'shared' ? activeApprovals : undefined;
-    const targetName = file.fileName || file.title || 'صورت‌جلسه';
-    const blob = await exportMinutesToPdf(
-      file.minutesData,
-      file.templateConfig,
-      approvalsForDoc,
-      targetName
+  const handleDuplicateSavedFile = async (source: SavedMinutesFile) => {
+    setBannerError(null);
+    const newId = await duplicateMinutesFile(source);
+    setPendingOpenTarget('editor');
+    setPendingOpenFileId(newId);
+    const baseName = toPersianDigits(source.fileName || source.title || 'صورت‌جلسه');
+    setInfoBanner(
+      `نسخه کپی «کپی ${baseName}» ایجاد شد و شما دبیر این صورت‌جلسه هستید.`
     );
-    triggerDownloadBlob(blob, targetName, 'pdf');
+  };
 
-    const canEditTarget =
-      file.status !== 'closed' &&
-      (file.source === 'personal' || file.creatorUid === user?.uid);
+  const ensureActiveSharedMinutesId = async (): Promise<{
+    minutesId: string;
+    resolvedTitle: string;
+  }> => {
+    if (!user || !user.emailVerified) {
+      throw new Error('برای اشتراک‌گذاری صورت‌جلسه، ابتدا با حساب گوگل وارد شوید.');
+    }
+    let targetMinutesId = activeFile?.source === 'shared' ? activeFile.id : null;
+    const resolvedTitle =
+      minutesData.title.trim() || activeFile?.fileName || activeFile?.title || 'صورت‌جلسه جدید';
 
-    if (authReady && !isSigningIn && user && user.emailVerified && canEditTarget) {
-      try {
-        await saveMinutesFile({
-          existingFileId: file.id,
-          fileName: file.fileName,
-          minutesData: file.minutesData,
-          templateConfig: file.templateConfig,
-          exported: true,
-          groupId: file.groupId,
-          groupName: file.groupName,
-          chairpersonEmail: file.chairpersonEmail,
-          chairpersonName: file.chairpersonName,
-          participants: file.participants,
-        });
-      } catch (cloudErr) {
-        setBannerError(formatFirebaseUserMessage(cloudErr));
+    if (!targetMinutesId) {
+      targetMinutesId = await saveMinutesFile({
+        existingFileId: null,
+        fileName: resolvedTitle,
+        minutesData,
+        templateConfig,
+        exported: false,
+        groupId: draftCollab.groupId,
+        groupName: draftCollab.groupName,
+        chairpersonEmail: draftCollab.chairpersonEmail,
+        chairpersonName: draftCollab.chairpersonName,
+        participants: draftCollab.participants,
+        forceShared: true,
+      });
+      setActiveFileId(targetMinutesId);
+      syncedActiveFileIdRef.current = targetMinutesId;
+      markSnapshotClean(minutesData, templateConfig, draftCollab);
+    }
+
+    return { minutesId: targetMinutesId, resolvedTitle };
+  };
+
+  const handleCreateShareInvite = async (
+    role: InviteRole,
+    isAttendee: boolean
+  ): Promise<MinutesInvite> => {
+    const { minutesId, resolvedTitle } = await ensureActiveSharedMinutesId();
+    return await createMinutesInvite(minutesId, role, resolvedTitle, isAttendee);
+  };
+
+  const handleToggleAllowLinkInvites = async (allow: boolean): Promise<void> => {
+    const { minutesId } = await ensureActiveSharedMinutesId();
+    await setMinutesAllowLinkInvites(minutesId, allow);
+  };
+
+  const handleInviteMemberByEmail = async (args: {
+    email: string;
+    name?: string;
+    role: InviteRole;
+    isAttendee: boolean;
+    sendEmail: boolean;
+  }): Promise<{ emailSent: boolean; emailNotice?: string }> => {
+    const { minutesId, resolvedTitle } = await ensureActiveSharedMinutesId();
+    await inviteMemberByEmail({
+      minutesId,
+      email: args.email,
+      name: args.name,
+      role: args.role,
+      isAttendee: args.isAttendee,
+    });
+
+    if (!args.sendEmail) {
+      return { emailSent: false };
+    }
+
+    const openUrl = (() => {
+      const url = new URL(window.location.href);
+      url.search = '';
+      url.hash = '';
+      url.searchParams.set('minutes', minutesId);
+      if (args.isAttendee) {
+        url.searchParams.set('confirmAttendee', '1');
       }
+      return url.toString();
+    })();
+
+    const { subject, htmlBody } = buildDirectInviteEmailContent({
+      title: minutesData.title,
+      fileName: resolvedTitle,
+      meetingDate: minutesData.date,
+      groupName: draftCollab.groupName,
+      secretaryName: toPersianDigits(user?.displayName || userEmail || 'دبیر جلسه'),
+      role: args.role,
+      isAttendee: args.isAttendee,
+      attendeeAssignedName: args.name,
+      openUrl,
+    });
+
+    try {
+      await sendGmailNotification({
+        toEmails: [normalizeEmail(args.email)],
+        subject,
+        htmlBody,
+      });
+      return { emailSent: true };
+    } catch (mailErr) {
+      return {
+        emailSent: false,
+        emailNotice: `عضو با ایمیل ${normalizeEmail(args.email)} به صورت‌جلسه اضافه شد اما ارسال خودکار ایمیل انجام نشد (${
+          mailErr instanceof Error ? mailErr.message : 'خطای جیمیل'
+        }). می‌توانید آدرس ورود زیر را مستقیماً برای ایشان ارسال کنید.`,
+      };
     }
   };
 
-  const handleStartNewDocument = () => {
-    setActiveFileId(null);
-    setMinutesData(EMPTY_MINUTES_DATA);
-    setDraftCollab({
+  const handleSendAttendeeConfirmEmail = async (targetEmail: string, attendeeName: string) => {
+    if (!activeFile || activeFile.source !== 'shared') {
+      throw new Error('ابتدا صورت‌جلسه را ذخیره کنید.');
+    }
+    const normEmail = normalizeEmail(targetEmail);
+    const attRow = (activeFile.minutesData.attendees || []).find(
+      (a) => normalizeEmail(a.email || '') === normEmail
+    );
+    const statusLabel =
+      attRow?.status === 'absent' || (attRow && !attRow.status && attRow.present === false)
+        ? 'غایب'
+        : attRow?.status === 'late'
+          ? 'با تأخیر'
+          : 'حاضر';
+    const confirmUrl = (() => {
+      const url = new URL(window.location.href);
+      url.search = '';
+      url.hash = '';
+      url.searchParams.set('minutes', activeFile.id);
+      url.searchParams.set('confirmAttendee', '1');
+      return url.toString();
+    })();
+    const { subject, htmlBody } = buildAttendeeConfirmationEmailContent({
+      title: activeFile.minutesData.title || activeFile.title,
+      fileName: activeFile.fileName,
+      meetingDate: activeFile.minutesData.date || activeFile.meetingDate,
+      secretaryName: toPersianDigits(
+        user?.displayName || activeFile.secretaryName || userEmail || 'دبیر جلسه'
+      ),
+      attendeeName: attendeeName || attRow?.name || normEmail,
+      attendeeRole: attRow?.role || '',
+      attendanceStatusLabel: statusLabel,
+      confirmUrl,
+    });
+    await sendGmailNotification({
+      toEmails: [normEmail],
+      subject,
+      htmlBody,
+    });
+  };
+
+  const handleConfirmMyAttendance = async () => {
+    if (!activeFile || activeFile.source !== 'shared') return;
+    await confirmMyAttendanceLink(activeFile.id);
+    setMinutesData((prev) => {
+      const next = {
+        ...prev,
+        attendees: prev.attendees.map((att) =>
+          normalizeEmail(att.email || '') === userEmail
+            ? { ...att, attendanceConfirmed: true }
+            : att
+        ),
+      };
+      markSnapshotClean(next, templateConfig, draftCollab);
+      return next;
+    });
+    setInfoBanner('حضور شما با موفقیت تایید شد و ارتباط ایمیل شما با فهرست حضار برقرار گردید.');
+  };
+
+  const handleUpdateMyAttendeeProfile = async (profile: { name: string; role: string }) => {
+    if (!activeFile || activeFile.source !== 'shared') return;
+    await updateMyAttendeeProfile(activeFile.id, profile);
+    const cleanName = toPersianDigits(profile.name.trim());
+    const cleanRole = toPersianDigits(profile.role.trim());
+    setMinutesData((prev) => {
+      const next = {
+        ...prev,
+        attendees: prev.attendees.map((att) =>
+          normalizeEmail(att.email || '') === userEmail
+            ? { ...att, name: cleanName, role: cleanRole }
+            : att
+        ),
+        signatories: prev.signatories.map((sig) =>
+          normalizeEmail(sig.email || '') === userEmail
+            ? { ...sig, name: cleanName, role: cleanRole }
+            : sig
+        ),
+      };
+      markSnapshotClean(next, templateConfig, draftCollab);
+      return next;
+    });
+    setInfoBanner('نام و سمت شما در فهرست حضار به‌روزرسانی شد.');
+  };
+
+  const handleUnlinkMyAttendance = async () => {
+    if (!activeFile || activeFile.source !== 'shared') return;
+    await unlinkMyAttendance(activeFile.id);
+    setMinutesData((prev) => {
+      const next = {
+        ...prev,
+        attendees: prev.attendees.map((att) =>
+          normalizeEmail(att.email || '') === userEmail
+            ? { ...att, email: '', attendanceConfirmed: false }
+            : att
+        ),
+        signatories: prev.signatories.map((sig) =>
+          normalizeEmail(sig.email || '') === userEmail ? { ...sig, email: '' } : sig
+        ),
+      };
+      markSnapshotClean(next, templateConfig, draftCollab);
+      return next;
+    });
+    setInfoBanner(
+      'ارتباط ایمیل شما از فهرست حضار قطع شد و تاییدیه شما از این صورت‌جلسه حذف گردید.'
+    );
+  };
+
+  // Clear stale "unlinked" top banner if the user's email becomes linked to an attendee row again
+  const isCurrentUserLinkedInDraft = useMemo(
+    () => Boolean(userEmail && findLinkedAttendeeForEmail(minutesData.attendees, userEmail)),
+    [minutesData.attendees, userEmail]
+  );
+  useEffect(() => {
+    if (isCurrentUserLinkedInDraft) {
+      setInfoBanner((prev) => (prev && prev.includes('قطع شد') ? null : prev));
+    }
+  }, [isCurrentUserLinkedInDraft]);
+
+  const handleTransferSecretary = async (targetEmail: string) => {
+    if (!activeFile || activeFile.source !== 'shared') {
+      throw new Error('ابتدا صورت‌جلسه را در حساب ذخیره کنید.');
+    }
+    const normalizedTarget = normalizeEmail(targetEmail);
+    const targetInfo = (activeFile.participants || []).find(
+      (p) => normalizeEmail(p.email) === normalizedTarget
+    );
+    const targetDisplay = toPersianDigits(targetInfo?.name || normalizedTarget);
+    await transferMinutesSecretary(activeFile.id, normalizedTarget);
+    setShareModalOpen(false);
+    setInfoBanner(
+      `نقش دبیر جلسه با موفقیت به «${targetDisplay}» منتقل شد. از این پس بستن صورت‌جلسه و مدیریت دسترسی‌ها در اختیار ایشان خواهد بود.`
+    );
+  };
+
+  const executeStartNewDocument = () => {
+    const nextCollab: MinutesCollabSettings = {
       groupId: '',
       groupName: '',
       chairpersonEmail: '',
@@ -853,8 +1728,21 @@ export default function App() {
       participants: userEmail
         ? [{ email: userEmail, name: toPersianDigits(user?.displayName || userEmail) }]
         : [],
-    });
+    };
+    setActiveFileId(null);
+    syncedActiveFileIdRef.current = null;
+    setMinutesData(EMPTY_MINUTES_DATA);
+    setDraftCollab(nextCollab);
+    markSnapshotClean(EMPTY_MINUTES_DATA, templateConfig, nextCollab);
     setActiveTab('content');
+  };
+
+  const handleStartNewDocument = () => {
+    guardLeaveEditor(executeStartNewDocument, {
+      forcePromptIfDirty: true,
+      customMessage:
+        'تغییرات صورت‌جلسه فعلی هنوز ذخیره نشده‌اند. آیا می‌خواهید پیش از ایجاد صورت‌جلسه جدید، تغییرات را ذخیره کنید؟',
+    });
   };
 
   const handleStartMinutesForGroup = (group: MeetingGroup) => {
@@ -862,6 +1750,7 @@ export default function App() {
     const todayPersian = toPersianDigits(new Intl.DateTimeFormat('fa-IR').format(new Date()));
 
     setActiveFileId(null);
+    syncedActiveFileIdRef.current = null;
     setDraftCollab({
       groupId: group.id,
       groupName: group.name,
@@ -898,6 +1787,8 @@ export default function App() {
         })),
       })
     );
+    setSavedSnapshot('');
+    setDismissedPromptSnapshot(null);
     setActiveTab('content');
   };
 
@@ -939,7 +1830,12 @@ export default function App() {
           status: activeFile.status,
           currentUserUid: user.uid,
           currentUserEmail: userEmail,
+          currentUserName: toPersianDigits(user.displayName || userEmail || ''),
           isSecretary: activeIsCreator,
+          isEditor: activeIsEditor,
+          canComment: activeCanComment,
+          secretaryEmail: activeFile.secretaryEmail,
+          secretaryName: activeFile.secretaryName || activeFile.creatorName,
           creatorEmail: activeFile.creatorEmail,
           creatorName: activeFile.creatorName,
           createdAtLabel: activeFile.createdAtLabel,
@@ -959,7 +1855,25 @@ export default function App() {
           onAddComment: (sectionKey, text) =>
             addSectionComment(activeFile.id, sectionKey, text),
           onDeleteComment: (commentId) => deleteSectionComment(activeFile.id, commentId),
-          onApproveMinutes: () => approveSharedMinutes(activeFile.id),
+          onApproveMinutes: async () => {
+            await approveSharedMinutes(activeFile.id);
+            setMinutesData((prev) => {
+              const next = {
+                ...prev,
+                attendees: prev.attendees.map((att) =>
+                  normalizeEmail(att.email || '') === userEmail
+                    ? { ...att, attendanceConfirmed: true }
+                    : att
+                ),
+              };
+              markSnapshotClean(next, templateConfig, draftCollab);
+              return next;
+            });
+            setInfoBanner('محتوای صورت‌جلسه و حضور شما در جلسه با موفقیت تایید و ثبت شد.');
+          },
+          onConfirmMyAttendance: handleConfirmMyAttendance,
+          onUpdateMyAttendeeProfile: handleUpdateMyAttendeeProfile,
+          onUnlinkMyAttendance: handleUnlinkMyAttendance,
           onCloseMinutes: async () => {
             await closeSharedMinutes(activeFile.id);
             const otherParticipants = Array.from(
@@ -991,7 +1905,11 @@ export default function App() {
                 closedAtLabel: closedAtDisplay,
                 groupName: activeFile.groupName,
                 closedByName: toPersianDigits(
-                  user.displayName || activeFile.creatorName || userEmail || 'دبیر جلسه'
+                  user.displayName ||
+                    activeFile.secretaryName ||
+                    activeFile.creatorName ||
+                    userEmail ||
+                    'دبیر جلسه'
                 ),
                 resolutions: activeFile.minutesData.resolutions || [],
                 decisions: activeFile.minutesData.decisions || [],
@@ -1036,12 +1954,56 @@ export default function App() {
   const isFullWorkspaceTab = activeTab === 'groups' || activeTab === 'analysis';
 
   const handlePreviewEditSection = (section: EditableSectionKey) => {
-    if (section === 'attendees' || section === 'signatories') {
-      setActiveTab('members');
+    const targetTab: WorkspaceTab =
+      section === 'attendees' || section === 'signatories' ? 'members' : 'content';
+    const navigateToSection = () => {
+      setActiveTab(targetTab);
+      setExternalJumpRequest({ section, nonce: Date.now() });
+    };
+    if (targetTab !== activeTab) {
+      guardLeaveEditor(navigateToSection);
     } else {
-      setActiveTab('content');
+      navigateToSection();
     }
-    setExternalJumpRequest({ section, nonce: Date.now() });
+  };
+
+  const renderSaveToolbarButton = () => {
+    if (!canSaveCurrentDocument) return null;
+    const isDisabled = isSavingCloud || justSavedCloud || !hasUnsavedChanges;
+    return (
+      <button
+        type="button"
+        disabled={isDisabled}
+        title={
+          isSavingCloud
+            ? 'در حال ذخیره...'
+            : justSavedCloud
+              ? 'ذخیره شد'
+              : hasUnsavedChanges
+                ? 'ذخیره تغییرات صورت‌جلسه'
+                : 'تغییری برای ذخیره وجود ندارد'
+        }
+        onClick={() => void handleSaveCurrentToCloud()}
+        className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+          justSavedCloud
+            ? 'bg-emerald-700 text-white ring-2 ring-emerald-300/80 cursor-default'
+            : isSavingCloud
+              ? 'bg-emerald-600/80 text-white cursor-wait'
+              : hasUnsavedChanges
+                ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs cursor-pointer'
+                : 'border border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+        }`}
+      >
+        {isSavingCloud ? (
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        ) : justSavedCloud ? (
+          <Check className="w-3.5 h-3.5" />
+        ) : (
+          <Save className="w-3.5 h-3.5" />
+        )}
+        {justSavedCloud ? 'ذخیره شد' : 'ذخیره'}
+      </button>
+    );
   };
 
   const railTabs: {
@@ -1114,7 +2076,9 @@ export default function App() {
           href="/"
           onClick={(e) => {
             e.preventDefault();
-            setActiveTab('content');
+            if (activeTab !== 'content') {
+              guardLeaveEditor(() => setActiveTab('content'));
+            }
           }}
           className="text-base lg:text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
         >
@@ -1136,11 +2100,15 @@ export default function App() {
                 </span>
               ) : activeCanEdit ? (
                 <span className="text-emerald-700 font-semibold whitespace-nowrap">
-                  باز · قابل ویرایش
+                  {activeIsEditor ? 'باز · امکان ویرایش' : 'باز · دبیر (قابل ویرایش)'}
+                </span>
+              ) : activeCanComment ? (
+                <span className="text-sky-700 font-semibold whitespace-nowrap">
+                  باز · امکان ثبت نظر
                 </span>
               ) : (
                 <span className="text-amber-700 font-semibold whitespace-nowrap">
-                  باز · مشاهده و ثبت نظر
+                  باز · مشاهده‌گر
                 </span>
               )}
               {activeFile.groupName && (
@@ -1186,27 +2154,14 @@ export default function App() {
             جدید
           </button>
 
-          {user && (!activeFile || activeCanEdit) && (
-            <button
-              type="button"
-              disabled={isSavingCloud}
-              onClick={() => void handleSaveCurrentToCloud()}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                justSavedCloud
-                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
-              }`}
-            >
-              {isSavingCloud ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : justSavedCloud ? (
-                <Check className="w-3.5 h-3.5 text-emerald-700" />
-              ) : (
-                <Save className="w-3.5 h-3.5" />
-              )}
-              {justSavedCloud ? 'ذخیره شد' : 'ذخیره'}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setShareModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/80 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Share2 className="w-3.5 h-3.5" />
+            اشتراک‌گذاری
+          </button>
 
           {authStatus === 'authenticated' && user ? (
             <div className="flex items-center gap-2 border-r border-slate-200 pr-2.5 mr-0.5 shrink-0">
@@ -1257,6 +2212,116 @@ export default function App() {
         </div>
       </header>
 
+      {pendingInviteToken && !user && (
+        <div className="no-print bg-blue-50 border-b border-blue-200 px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-blue-950">
+          <div className="flex items-center gap-2">
+            <Link2 className="w-4 h-4 text-blue-700 shrink-0" />
+            <span>
+              شما از طریق لینک اشتراک‌گذاری به یک صورت‌جلسه دعوت شده‌اید. برای پیوستن، ابتدا با حساب گوگل وارد شوید.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={authStatus !== 'unauthenticated'}
+              onClick={() => void handleSignIn()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              ورود با گوگل و پیوستن
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPendingInviteToken(null);
+                try {
+                  sessionStorage.removeItem('sooratjalase_pending_invite');
+                  const cleanUrl = new URL(window.location.href);
+                  cleanUrl.searchParams.delete('invite');
+                  window.history.replaceState(
+                    {},
+                    '',
+                    cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
+                  );
+                } catch {
+                  // Ignore
+                }
+              }}
+              className="text-slate-500 hover:text-slate-800 p-1"
+              aria-label="بستن اعلان دعوت"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingOpenFileId && !pendingInviteToken && !user && (
+        <div className="no-print bg-blue-50 border-b border-blue-200 px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-blue-950">
+          <div className="flex items-center gap-2">
+            <Mail className="w-4 h-4 text-blue-700 shrink-0" />
+            <span>
+              شما از طریق ایمیل به یک صورت‌جلسه دعوت شده‌اید. برای مشاهده مستقیم صورت‌جلسه، ابتدا با حساب گوگل وارد شوید.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={authStatus !== 'unauthenticated'}
+              onClick={() => void handleSignIn()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              ورود با گوگل و مشاهده صورت‌جلسه
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPendingOpenFileId(null);
+                try {
+                  sessionStorage.removeItem('sooratjalase_pending_minutes');
+                  sessionStorage.removeItem('sooratjalase_pending_confirm_attendee');
+                  const cleanUrl = new URL(window.location.href);
+                  cleanUrl.searchParams.delete('minutes');
+                  cleanUrl.searchParams.delete('confirmAttendee');
+                  window.history.replaceState(
+                    {},
+                    '',
+                    cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
+                  );
+                } catch {
+                  // Ignore
+                }
+              }}
+              className="text-slate-500 hover:text-slate-800 p-1"
+              aria-label="بستن اعلان دعوت ایمیلی"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {joiningInvite && (
+        <div className="no-print bg-blue-50 border-b border-blue-200 px-6 py-2 text-xs text-blue-900 flex items-center gap-2">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700 shrink-0" />
+          <span>در حال تایید لینک اشتراک‌گذاری و افزودن شما به صورت‌جلسه...</span>
+        </div>
+      )}
+
+      {infoBanner && (
+        <div className="no-print bg-emerald-50 border-b border-emerald-200 px-6 py-2 text-xs text-emerald-900 flex items-center justify-between gap-4">
+          <span>{toPersianDigits(infoBanner)}</span>
+          <button
+            type="button"
+            onClick={() => setInfoBanner(null)}
+            className="font-semibold hover:underline shrink-0"
+          >
+            بستن
+          </button>
+        </div>
+      )}
+
       {combinedError && (
         <div className="no-print bg-red-50 border-b border-red-200 px-6 py-2 text-xs text-red-800 flex items-center justify-between gap-4">
           <span>{toPersianDigits(combinedError)}</span>
@@ -1283,7 +2348,9 @@ export default function App() {
                 <div className="text-xs font-bold text-slate-900">
                   {pendingEmailNotice.type === 'opened'
                     ? `ارسال ایمیل دعوت و اطلاع‌رسانی صورت‌جلسه باز «${pendingEmailNotice.title}»`
-                    : `ارسال ایمیل بسته شدن نهایی صورت‌جلسه «${pendingEmailNotice.title}»`}
+                    : pendingEmailNotice.type === 'attendee_confirm'
+                      ? `ارسال ایمیل درخواست تایید حضور در فهرست حضار برای «${pendingEmailNotice.title}»`
+                      : `ارسال ایمیل بسته شدن نهایی صورت‌جلسه «${pendingEmailNotice.title}»`}
                 </div>
                 <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span>
@@ -1371,12 +2438,17 @@ export default function App() {
               key={item.key}
               type="button"
               onClick={() => {
-                setAnalysisScopeRequest(null);
-                setExternalJumpRequest(null);
-                if (item.key === 'files') {
-                  setFilesTabNonce((n) => n + 1);
-                }
-                setActiveTab(item.key);
+                if (item.key === activeTab) return;
+                guardLeaveEditor(() => {
+                  setAnalysisScopeRequest(null);
+                  setExternalJumpRequest(null);
+                  if (item.key === 'files') {
+                    setFilesDefaultStatusFilter('open');
+                    setFilesDefaultArchiveMode(false);
+                    setFilesTabNonce((n) => n + 1);
+                  }
+                  setActiveTab(item.key);
+                });
               }}
               className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
@@ -1498,57 +2570,15 @@ export default function App() {
                           </button>
                         </div>
 
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={isExportingPdf}
-                            onClick={() => void handleExportPdf()}
-                            style={{ fontSize: '11.5px' }}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                          >
-                            {isExportingPdf ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                در حال تولید PDF...
-                              </>
-                            ) : (
-                              <>
-                                <Download className="w-3.5 h-3.5" />
-                                دانلود PDF
-                              </>
-                            )}
-                          </button>
+                        {renderSaveToolbarButton()}
 
-                          <button
-                            type="button"
-                            disabled={isExporting}
-                            onClick={() => void handleExportWord()}
-                            style={{ fontSize: '11.5px' }}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                          >
-                            {isExporting ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                در حال آماده‌سازی...
-                              </>
-                            ) : (
-                              <>
-                                <Download className="w-3.5 h-3.5" />
-                                دانلود Word
-                              </>
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handlePrintDocument()}
-                            style={{ fontSize: '12.5px' }}
-                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            چاپ سند
-                          </button>
-                        </div>
+                        <ExportPrintMenu
+                          isExportingPdf={isExportingPdf}
+                          isExportingWord={isExporting}
+                          onExportPdf={handleExportPdf}
+                          onExportWord={handleExportWord}
+                          onPrint={handlePrintDocument}
+                        />
                       </div>
                     </div>
 
@@ -1606,16 +2636,35 @@ export default function App() {
                     currentUserEmail={userEmail}
                     currentUserName={user?.displayName || userEmail || 'خودم'}
                     creatorEmail={activeFile?.creatorEmail || userEmail}
+                    secretaryEmail={
+                      activeFile ? activeFile.secretaryEmail || activeFile.creatorEmail : userEmail
+                    }
                     groups={groups}
                     collabSettings={draftCollab}
                     onCollabChange={setDraftCollab}
                     onApplyTemplateConfig={(cfg) => setTemplateConfig(normalizeConfig(cfg))}
                     isReadOnly={Boolean(activeFile && !activeCanEdit)}
+                    canManageAccess={!activeIsClosed && (!activeFile || activeIsCreator)}
+                    isSharedSaved={Boolean(activeFile && activeFile.source === 'shared')}
+                    isCurrentUserSecretary={Boolean(
+                      activeFile && activeFile.source === 'shared' && activeIsCreator
+                    )}
+                    savedParticipantEmails={activeFile?.participantEmails || []}
+                    commenterEmails={activeFile?.commenterEmails || []}
+                    editorEmails={activeFile?.editorEmails || []}
                     isClosed={activeIsClosed}
                     closedAtLabel={activeFile?.closedAtLabel || ''}
                     closedByName={activeFile?.closedByName || ''}
-                    onNavigateToGroups={() => setActiveTab('groups')}
+                    onTransferSecretary={handleTransferSecretary}
+                    onConfirmMyAttendance={handleConfirmMyAttendance}
+                    onUpdateMyAttendeeProfile={handleUpdateMyAttendeeProfile}
+                    onUnlinkMyAttendance={handleUnlinkMyAttendance}
+                    onSendAttendeeConfirmEmail={handleSendAttendeeConfirmEmail}
+                    onNavigateToGroups={() => guardLeaveEditor(() => setActiveTab('groups'))}
                     externalJumpRequest={externalJumpRequest}
+                    activeFileId={activeFileId}
+                    approvals={activeApprovals}
+                    savedAttendees={activeFile?.minutesData.attendees || []}
                   />
                 ) : activeTab === 'saved' ? (
                   <SavedTemplatesPanel
@@ -1636,27 +2685,73 @@ export default function App() {
                     currentUserEmail={userEmail}
                     onSignIn={() => void handleSignIn()}
                     files={cloudFiles}
+                    groups={groups}
+                    archivedFileIds={archivedMinutesIds}
                     filesLoading={filesLoading}
                     activeFileId={activeFileId}
                     onOpenFile={handleOpenCloudFile}
-                    onDownloadFileWord={handleDownloadSavedFileWord}
-                    onDownloadFilePdf={handleDownloadSavedFilePdf}
+                    onPreviewFile={handlePreviewCloudFile}
+                    onDuplicateFile={handleDuplicateSavedFile}
                     onRenameFile={async (fileId, newName) => {
                       await renameMinutesFile(fileId, newName);
                       if (activeFileId === fileId) {
-                        setMinutesData((prev) => ({
-                          ...prev,
-                          title: toPersianDigits(newName.trim()) || prev.title,
-                        }));
+                        const wasClean = !hasUnsavedChanges;
+                        const nextMinutes = {
+                          ...minutesData,
+                          title: toPersianDigits(newName.trim()) || minutesData.title,
+                        };
+                        setMinutesData(nextMinutes);
+                        if (wasClean) {
+                          markSnapshotClean(nextMinutes, templateConfig, draftCollab);
+                        }
                       }
                     }}
                     onDeleteFile={async (fileId) => {
+                      const targetFile = cloudFiles.find((f) => f.id === fileId);
+                      const wasSecretary = Boolean(
+                        targetFile &&
+                          targetFile.source === 'shared' &&
+                          isUserSecretaryOfFile(targetFile, user?.uid || '', userEmail)
+                      );
                       await deleteMinutesFile(fileId);
                       if (activeFileId === fileId) {
                         setActiveFileId(null);
+                        syncedActiveFileIdRef.current = null;
+                      }
+                      if (targetFile?.source === 'shared') {
+                        const titleDisp = toPersianDigits(
+                          targetFile.fileName || targetFile.title || 'صورت‌جلسه'
+                        );
+                        setInfoBanner(
+                          wasSecretary
+                            ? `دسترسی شما از «${titleDisp}» حذف شد. صورت‌جلسه با تمام نظرات، تاییدیه‌ها و ویرایش‌ها حفظ شده و نقش دبیر به عضو بعدی منتقل گردید.`
+                            : `دسترسی شما از «${titleDisp}» حذف شد. تمام نظرات، تاییدیه‌ها و ویرایش‌های ثبت‌شده شما روی صورت‌جلسه حفظ شده است؛ برای بازگشت باید دوباره دعوت شوید یا از لینک اشتراک‌گذاری استفاده کنید.`
+                        );
                       }
                     }}
+                    onArchiveFile={async (fileId) => {
+                      const targetFile = cloudFiles.find((f) => f.id === fileId);
+                      await archiveMinutesFile(fileId);
+                      const titleDisp = toPersianDigits(
+                        targetFile?.fileName || targetFile?.title || 'صورت‌جلسه'
+                      );
+                      setInfoBanner(
+                        `صورت‌جلسه «${titleDisp}» به بخش بایگانی منتقل شد. هر زمان بخواهید با روشن کردن سوییچ «بایگانی» به آن دسترسی دارید.`
+                      );
+                    }}
+                    onUnarchiveFile={async (fileId) => {
+                      const targetFile = cloudFiles.find((f) => f.id === fileId);
+                      await unarchiveMinutesFile(fileId);
+                      const titleDisp = toPersianDigits(
+                        targetFile?.fileName || targetFile?.title || 'صورت‌جلسه'
+                      );
+                      setInfoBanner(
+                        `صورت‌جلسه «${titleDisp}» از بایگانی خارج شد و به فهرست اصلی بازگشت.`
+                      );
+                    }}
                     defaultFilterNonce={filesTabNonce}
+                    defaultStatusFilter={filesDefaultStatusFilter}
+                    defaultArchiveMode={filesDefaultArchiveMode}
                   />
                 )}
               </div>
@@ -1672,7 +2767,10 @@ export default function App() {
             </div>
 
             {/* Live Document Canvas */}
-            <section className="flex-1 min-h-0 min-w-0 lg:h-full flex flex-col bg-slate-100 lg:overflow-hidden">
+            <section
+              ref={livePreviewCanvasRef}
+              className="flex-1 min-h-0 min-w-0 lg:h-full flex flex-col bg-slate-100 lg:overflow-hidden"
+            >
               {/* Canvas Toolbar */}
               <div className="no-print min-h-12 py-1.5 bg-slate-50 border-b border-slate-200 px-4 lg:px-5 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
                 <div className="flex items-center gap-2 text-xs text-slate-600 tabular-nums">
@@ -1710,62 +2808,23 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={isExportingPdf}
-                      onClick={() => void handleExportPdf()}
-                      style={{ fontSize: '11.5px' }}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {isExportingPdf ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          در حال تولید PDF...
-                        </>
-                      ) : (
-                        <>
-                          <Download className="w-3.5 h-3.5" />
-                          دانلود PDF
-                        </>
-                      )}
-                    </button>
+                  {renderSaveToolbarButton()}
 
-                    <button
-                      type="button"
-                      disabled={isExporting}
-                      onClick={() => void handleExportWord()}
-                      style={{ fontSize: '11.5px' }}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {isExporting ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          در حال آماده‌سازی...
-                        </>
-                      ) : (
-                        <>
-                          <Download className="w-3.5 h-3.5" />
-                          دانلود Word
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handlePrintDocument()}
-                      style={{ fontSize: '12.5px' }}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      چاپ سند
-                    </button>
-                  </div>
+                  <ExportPrintMenu
+                    isExportingPdf={isExportingPdf}
+                    isExportingWord={isExporting}
+                    onExportPdf={handleExportPdf}
+                    onExportWord={handleExportWord}
+                    onPrint={handlePrintDocument}
+                  />
                 </div>
               </div>
 
               {/* Scrollable Paper Sheet Viewport */}
-              <div className="print-canvas-scroll flex-1 min-h-0 min-w-0 overflow-auto p-6 lg:p-10">
+              <div
+                ref={livePreviewScrollRef}
+                className="print-canvas-scroll flex-1 min-h-0 min-w-0 overflow-auto p-6 lg:p-10"
+              >
                 <div className="print-sheet-wrapper w-fit mx-auto">
                   <DocumentPreview
                     data={minutesData}
@@ -1787,6 +2846,80 @@ export default function App() {
           </>
         )}
       </main>
+
+      {/* Shareable Invite & Direct Email Modal */}
+      <ShareMinutesModal
+        isOpen={shareModalOpen}
+        onClose={() => setShareModalOpen(false)}
+        minutesId={activeFile?.source === 'shared' ? activeFile.id : null}
+        minutesTitle={minutesData.title.trim() || activeFile?.fileName || 'صورت‌جلسه جدید'}
+        isClosed={activeIsClosed}
+        isAuthenticated={Boolean(user && user.emailVerified)}
+        isSecretary={activeIsCreator}
+        isUnsavedDraft={!activeFile || activeFile.source !== 'shared'}
+        allowLinkInvites={activeFile?.allowLinkInvites !== false}
+        activeInvites={activeInvites}
+        secretaryEmail={
+          activeFile ? activeFile.secretaryEmail || activeFile.creatorEmail : userEmail
+        }
+        commenterEmails={activeFile?.commenterEmails || []}
+        editorEmails={activeFile?.editorEmails || []}
+        participants={activeFile?.participants || draftCollab.participants}
+        attendees={activeFile?.minutesData.attendees || minutesData.attendees}
+        hasGmailToken={hasGmailToken}
+        onSignIn={() => void handleSignIn()}
+        onToggleAllowLinkInvites={handleToggleAllowLinkInvites}
+        onCreateInvite={handleCreateShareInvite}
+        onRevokeInvite={revokeMinutesInvite}
+        onInviteByEmail={handleInviteMemberByEmail}
+        onUpdateMemberRole={async (targetEmail, nextRole) => {
+          if (activeFile?.source === 'shared') {
+            await updateParticipantRole(activeFile.id, targetEmail, nextRole);
+          }
+        }}
+        onTransferSecretary={handleTransferSecretary}
+      />
+
+      {/* Attendee Invite Confirmation Modal */}
+      <InviteAttendeeConfirmModal
+        inviteInfo={pendingAttendeeInvitePreview}
+        busy={confirmingAttendeeInvite}
+        onConfirm={(acceptAsAttendee) => void handleConfirmAttendeeInviteDecision(acceptAsAttendee)}
+        onCancel={handleCancelAttendeeInvite}
+      />
+
+      {/* Unsaved Changes Confirmation Modal */}
+      <UnsavedChangesModal
+        isOpen={Boolean(pendingNavigation)}
+        sectionLabel={pendingNavigation?.sectionLabel || 'محتوای صورت‌جلسه'}
+        customMessage={pendingNavigation?.customMessage}
+        isSaving={isSavingCloud}
+        onSaveAndContinue={() => {
+          void (async () => {
+            const pending = pendingNavigation;
+            if (!pending) return;
+            const ok = await handleSaveCurrentToCloud();
+            setPendingNavigation(null);
+            if (ok) {
+              pending.action();
+            }
+          })();
+        }}
+        onDiscardAndContinue={() => {
+          const pending = pendingNavigation;
+          setPendingNavigation(null);
+          if (!pending) return;
+          if (!pending.forcePromptIfDirty) {
+            setDismissedPromptSnapshot(currentSnapshot);
+          }
+          pending.action();
+        }}
+        onCancel={() => {
+          if (!isSavingCloud) {
+            setPendingNavigation(null);
+          }
+        }}
+      />
 
       {/* Non-dismissible OAuth Login Processing Overlay */}
       {authStatus === 'signing-in' && (

@@ -548,7 +548,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
             <span>
               {isClosed
                 ? 'این صورت‌جلسه بسته و قفل شده است'
-                : 'حالت مشاهده (ویرایش فقط برای دبیر جلسه)'}
+                : 'حالت مشاهده (ویرایش فقط برای دبیر و ویرایشگران جلسه)'}
             </span>
           </div>
           <p className="text-[11px] opacity-90">
@@ -556,7 +556,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
               ? toPersianDigits(
                   `توسط ${closedByName || 'دبیر جلسه'}${closedAtLabel ? ` در تاریخ ${closedAtLabel}` : ''} تایید و بسته شده و دیگر برای هیچ‌کس قابل ویرایش نیست.`
                 )
-              : 'شما می‌توانید در پیش‌نمایش سمت چپ روی تیترهای اصلی نظر بگذارید و در انتهای صفحه صورت‌جلسه را تایید کنید.'}
+              : 'شما می‌توانید در پیش‌نمایش سمت چپ روی تیترهای اصلی نظر بگذارید و در صورت حضور در فهرست حضار، صورت‌جلسه را تایید و امضا کنید.'}
           </p>
         </div>
       )}

@@ -25,7 +25,7 @@ import type {
   MinutesApproval,
   TemplateConfig,
 } from '../types/minutes';
-import { normalizeEmail } from '../firebase/schemas';
+import { normalizeEmail, resolveEffectiveSignatories } from '../firebase/schemas';
 import { toPersianDigits } from './persianNumbers';
 
 function mapFontFamily(font: DocumentFontFamily): string {
@@ -933,18 +933,7 @@ export async function exportMinutesToDocx(
     }
 
     if (section.id === 'signatories') {
-      const signatoryAttendees = (data.attendees || []).filter(
-        (a) => a.isSignatory && a.status !== 'absent' && a.present !== false
-      );
-      const resolvedSignatories =
-        signatoryAttendees.length > 0
-          ? signatoryAttendees.map((a) => ({ id: a.id, name: a.name, role: a.role, email: a.email }))
-          : (data.signatories || []).filter((s: { name?: string; email?: string }) => {
-              const attMatch = (data.attendees || []).find(
-                (at) => at.email && s.email && normalizeEmail(at.email) === normalizeEmail(s.email)
-              );
-              return !attMatch || (attMatch.status !== 'absent' && attMatch.present !== false);
-            });
+      const resolvedSignatories = resolveEffectiveSignatories(data.attendees, data.signatories);
 
       if (resolvedSignatories.length > 0) {
         bodyChildren.push(makeSectionHeading('امضاکنندگان و تایید نهایی'));

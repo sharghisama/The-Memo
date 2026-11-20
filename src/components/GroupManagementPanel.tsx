@@ -963,10 +963,12 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
                           </div>
                           <div className="text-[11px] text-slate-500 tabular-nums flex flex-wrap items-center gap-x-2">
                             {file.meetingDate && <span>تاریخ: {toPersianDigits(file.meetingDate)}</span>}
-                            {file.creatorName && (
+                            {(file.secretaryName || file.creatorName) && (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span>دبیر جلسه: {toPersianDigits(file.creatorName)}</span>
+                                <span>
+                                  دبیر جلسه: {toPersianDigits(file.secretaryName || file.creatorName)}
+                                </span>
                               </>
                             )}
                           </div>

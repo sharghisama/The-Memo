@@ -10,6 +10,7 @@ export interface Attendee {
   status?: AttendeeStatus;
   isSignatory?: boolean;
   email?: string;
+  attendanceConfirmed?: boolean;
 }
 
 export interface AgendaItem {
@@ -175,6 +176,7 @@ export type MinutesChangeActionType =
   | 'updated'
   | 'renamed'
   | 'members_synced'
+  | 'secretary_transferred'
   | 'closed';
 
 export interface MinutesChangeLog {
@@ -189,6 +191,21 @@ export interface MinutesChangeLog {
   participantEmails: string[];
   createdAtLabel: string;
   createdAtMs: number;
+}
+
+export type InviteRole = 'viewer' | 'commenter' | 'editor';
+
+export interface MinutesInvite {
+  id: string;
+  minutesId: string;
+  minutesTitle: string;
+  role: InviteRole;
+  isAttendee?: boolean;
+  createdByUid: string;
+  createdByName: string;
+  active: boolean;
+  createdAtMs: number;
+  createdAtLabel: string;
 }
 
 export interface SavedMinutesFile {
@@ -206,10 +223,16 @@ export interface SavedMinutesFile {
   creatorUid: string;
   creatorEmail: string;
   creatorName: string;
+  secretaryEmail: string;
+  secretaryName: string;
   chairpersonEmail: string;
   chairpersonName: string;
   participantEmails: string[];
   participants: ParticipantInfo[];
+  commenterEmails?: string[];
+  hasExplicitCommenterEmails?: boolean;
+  editorEmails?: string[];
+  allowLinkInvites?: boolean;
   minutesData: MeetingMinutesData;
   templateConfig: TemplateConfig;
   createdAtMs: number;

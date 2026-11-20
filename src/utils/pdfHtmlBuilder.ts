@@ -488,9 +488,11 @@ export function buildPdfDocumentHtml(
       }
 
       if (section.id === 'signatories') {
-        const signatoryAttendees = (data.attendees || []).filter(
-          (a) => a.isSignatory && a.status !== 'absent' && a.present !== false
-        );
+        const attList = data.attendees || [];
+        const isAttPresent = (a: { status?: string; present?: boolean }) =>
+          a.status !== 'absent' && !(!a.status && a.present === false);
+        const signatoryAttendees = attList.filter((a) => Boolean(a.isSignatory) && isAttPresent(a));
+        const hasExplicitFlags = attList.some((a) => typeof a.isSignatory === 'boolean');
         const resolvedSignatories =
           signatoryAttendees.length > 0
             ? signatoryAttendees.map((a) => ({
@@ -499,12 +501,17 @@ export function buildPdfDocumentHtml(
                 role: a.role,
                 email: a.email,
               }))
-            : (data.signatories || []).filter((s: { name?: string; email?: string }) => {
-                const attMatch = (data.attendees || []).find(
-                  (at) => at.email && s.email && normalizeEmail(at.email) === normalizeEmail(s.email)
-                );
-                return !attMatch || (attMatch.status !== 'absent' && attMatch.present !== false);
-              });
+            : !hasExplicitFlags && attList.length > 0
+              ? (data.signatories || []).filter((s: { name?: string; email?: string }) => {
+                  const sEmail = normalizeEmail(s.email);
+                  const attMatch = attList.find(
+                    (at) =>
+                      (sEmail && normalizeEmail(at.email) === sEmail) ||
+                      (s.name && at.name && s.name.trim() === at.name.trim())
+                  );
+                  return Boolean(attMatch && isAttPresent(attMatch));
+                })
+              : [];
 
         if (resolvedSignatories.length > 0) {
           const cols =

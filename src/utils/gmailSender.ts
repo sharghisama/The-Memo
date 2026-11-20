@@ -98,6 +98,7 @@ export function buildOpenedMinutesEmailContent(args: {
   creatorName: string;
   agendaItems: AgendaItem[];
   summary: string;
+  openUrl?: string;
 }): { subject: string; htmlBody: string } {
   const docTitle = toPersianDigits(args.title || args.fileName || 'صورت‌جلسه جدید');
   const subject = `دعوت و ثبت صورت‌جلسه باز: ${docTitle}`;
@@ -115,6 +116,14 @@ export function buildOpenedMinutesEmailContent(args: {
       )}${args.summary.length > 800 ? '...' : ''}</p>`
     : '';
 
+  const openButtonHtml = args.openUrl
+    ? `<div style="margin-top:18px;text-align:center;">
+          <a href="${escapeHtml(args.openUrl)}" style="display:inline-block;background:#1d4ed8;color:#ffffff;text-decoration:none;font-weight:bold;font-size:13px;padding:10px 22px;border-radius:6px;">
+            مشاهده صورت‌جلسه در سامانه
+          </a>
+        </div>`
+    : '';
+
   const htmlBody = `
     <div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;line-height:1.8;color:#0f172a;background:#f8fafc;padding:24px;">
       <div style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;">
@@ -130,6 +139,7 @@ export function buildOpenedMinutesEmailContent(args: {
         </div>
         ${agendaHtml}
         ${summaryPreview}
+        ${openButtonHtml}
       </div>
     </div>
   `;
@@ -194,3 +204,107 @@ export function buildClosedMinutesEmailContent(args: {
 
   return { subject, htmlBody };
 }
+
+const INVITE_ROLE_LABELS: Record<'viewer' | 'commenter' | 'editor', string> = {
+  viewer: 'مشاهده‌گر (فقط مشاهده صورت‌جلسه)',
+  commenter: 'امکان ثبت نظر (مشاهده و ثبت نظر روی بخش‌ها)',
+  editor: 'امکان ویرایش (مشاهده، ثبت نظر و ویرایش محتوا)',
+};
+
+export function buildDirectInviteEmailContent(args: {
+  title: string;
+  fileName: string;
+  meetingDate: string;
+  groupName: string;
+  secretaryName: string;
+  role: 'viewer' | 'commenter' | 'editor';
+  isAttendee: boolean;
+  attendeeAssignedName?: string;
+  openUrl: string;
+}): { subject: string; htmlBody: string } {
+  const docTitle = toPersianDigits(args.title || args.fileName || 'صورت‌جلسه');
+  const roleLabel = INVITE_ROLE_LABELS[args.role];
+  const subject = args.isAttendee
+    ? `دعوت به صورت‌جلسه و تایید حضور: ${docTitle}`
+    : `دعوت به صورت‌جلسه: ${docTitle}`;
+
+  const attendeeBlock = args.isAttendee
+    ? `<div style="margin:14px 0;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:6px;padding:12px 14px;font-size:12px;color:#065f46;">
+        <strong>دعوت به‌عنوان حضار جلسه:</strong> دبیر جلسه شما را${
+          args.attendeeAssignedName
+            ? ` با نام «${escapeHtml(toPersianDigits(args.attendeeAssignedName))}»`
+            : ''
+        } در فهرست حضار جلسه قرار داده است. لطفاً پس از ورود به سامانه، حضور خود را تایید کنید تا ارتباط ایمیل شما با نامتان برقرار شود.
+      </div>`
+    : '';
+
+  const htmlBody = `
+    <div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;line-height:1.8;color:#0f172a;background:#f8fafc;padding:24px;">
+      <div style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;">
+        <div style="font-size:12px;color:#1d4ed8;font-weight:bold;margin-bottom:6px;">دعوت‌نامه مستقیم صورت‌جلسه</div>
+        <h2 style="margin:0 0 12px;font-size:18px;color:#0f172a;">${escapeHtml(docTitle)}</h2>
+        <p style="margin:0 0 14px;font-size:13px;color:#334155;">
+          <strong>${escapeHtml(toPersianDigits(args.secretaryName || 'دبیر جلسه'))}</strong> شما را با سطح دسترسی <strong>${escapeHtml(roleLabel)}</strong> به این صورت‌جلسه دعوت کرده است.
+        </p>
+        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:12px 14px;font-size:12px;color:#334155;">
+          ${args.groupName ? `<div><strong>گروه:</strong> ${escapeHtml(toPersianDigits(args.groupName))}</div>` : ''}
+          ${args.meetingDate ? `<div><strong>تاریخ جلسه:</strong> ${escapeHtml(toPersianDigits(args.meetingDate))}</div>` : ''}
+          <div><strong>سطح دسترسی:</strong> ${escapeHtml(roleLabel)}</div>
+        </div>
+        ${attendeeBlock}
+        <div style="margin-top:18px;text-align:center;">
+          <a href="${escapeHtml(args.openUrl)}" style="display:inline-block;background:#1d4ed8;color:#ffffff;text-decoration:none;font-weight:bold;font-size:13px;padding:10px 22px;border-radius:6px;">
+            ${args.isAttendee ? 'مشاهده صورت‌جلسه و تایید حضور' : 'باز کردن صورت‌جلسه'}
+          </a>
+        </div>
+      </div>
+    </div>
+  `;
+
+  return { subject, htmlBody };
+}
+
+export function buildAttendeeConfirmationEmailContent(args: {
+  title: string;
+  fileName: string;
+  meetingDate: string;
+  secretaryName: string;
+  attendeeName: string;
+  attendeeRole: string;
+  attendanceStatusLabel: string;
+  confirmUrl: string;
+}): { subject: string; htmlBody: string } {
+  const docTitle = toPersianDigits(args.title || args.fileName || 'صورت‌جلسه');
+  const subject = `درخواست تایید حضور در صورت‌جلسه: ${docTitle}`;
+
+  const htmlBody = `
+    <div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;line-height:1.8;color:#0f172a;background:#f8fafc;padding:24px;">
+      <div style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;">
+        <div style="font-size:12px;color:#047857;font-weight:bold;margin-bottom:6px;">تایید حضور در فهرست حضار جلسه</div>
+        <h2 style="margin:0 0 12px;font-size:18px;color:#0f172a;">${escapeHtml(docTitle)}</h2>
+        <p style="margin:0 0 14px;font-size:13px;color:#334155;">
+          دبیر جلسه (<strong>${escapeHtml(toPersianDigits(args.secretaryName || 'دبیر جلسه'))}</strong>) ایمیل شما را به عنوان عضو فهرست حضور و غیاب به نام <strong>«${escapeHtml(
+            toPersianDigits(args.attendeeName || 'عضو جلسه')
+          )}»</strong> متصل کرده است.
+        </p>
+        <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:12px 14px;font-size:12px;color:#334155;">
+          <div><strong>نام ثبت‌شده:</strong> ${escapeHtml(toPersianDigits(args.attendeeName || '—'))}</div>
+          ${args.attendeeRole ? `<div><strong>سمت:</strong> ${escapeHtml(toPersianDigits(args.attendeeRole))}</div>` : ''}
+          <div><strong>وضعیت ثبت‌شده:</strong> ${escapeHtml(args.attendanceStatusLabel)}</div>
+          ${args.meetingDate ? `<div><strong>تاریخ جلسه:</strong> ${escapeHtml(toPersianDigits(args.meetingDate))}</div>` : ''}
+        </div>
+        <p style="margin:14px 0 0;font-size:12px;color:#475569;">
+          با تایید حضور، ارتباط بین ایمیل شما و این نام در صورت‌جلسه برقرار می‌شود و می‌توانید نام/سمت خود را ویرایش کرده و صورت‌جلسه را تایید و امضا نمایید.
+        </p>
+        <div style="margin-top:18px;text-align:center;">
+          <a href="${escapeHtml(args.confirmUrl)}" style="display:inline-block;background:#047857;color:#ffffff;text-decoration:none;font-weight:bold;font-size:13px;padding:10px 22px;border-radius:6px;">
+            ورود به سامانه و تایید حضور
+          </a>
+        </div>
+      </div>
+    </div>
+  `;
+
+  return { subject, htmlBody };
+}
+

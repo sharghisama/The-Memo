@@ -233,7 +233,7 @@
     },
     "SharedMinutes": {
       "title": "SharedMinutes",
-      "description": "Collaborative meeting minutes shared with group or email-invited participants, with secretary-only (creator) edit and closing permissions.",
+      "description": "Collaborative meeting minutes shared with group or email-invited participants, with transferable active secretary role, invited editors, and non-destructive per-user self-removal.",
       "type": "object",
       "properties": {
         "id": {
@@ -290,6 +290,16 @@
           "type": "string",
           "maxLength": 120
         },
+        "secretaryEmail": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Active secretary's verified lowercase email (defaults to creatorEmail on legacy docs; transferable to any joined member or auto-handed off to the first editor when the secretary leaves)."
+        },
+        "secretaryName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the active secretary."
+        },
         "chairpersonEmail": {
           "type": "string",
           "maxLength": 254,
@@ -306,6 +316,23 @@
         "participants": {
           "type": "array",
           "description": "Structured participant entries (bounded <= 60)."
+        },
+        "commenterEmails": {
+          "type": "array",
+          "description": "Optional lowercase emails of participants granted commenter permissions (bounded <= 60). Commenters may view and post comments while open, but cannot edit content."
+        },
+        "editorEmails": {
+          "type": "array",
+          "description": "Optional lowercase emails of participants invited with editor permissions (bounded <= 60). Editors may modify content fields while open, but cannot close, change attendance status, or delete."
+        },
+        "allowLinkInvites": {
+          "type": "boolean",
+          "description": "Whether link-based invitations are enabled for this minutes (defaults to true; when false, only direct email invitations by the secretary are allowed)."
+        },
+        "lastJoinedInviteToken": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional token ID recorded during invite-link self-join for server-side rule verification."
         },
         "minutesData": {
           "type": "object"
@@ -532,7 +559,14 @@
         },
         "actionType": {
           "type": "string",
-          "enum": ["created", "updated", "renamed", "members_synced", "closed"]
+          "enum": [
+            "created",
+            "updated",
+            "renamed",
+            "members_synced",
+            "secretary_transferred",
+            "closed"
+          ]
         },
         "summary": {
           "type": "string",
@@ -569,6 +603,93 @@
         "createdAtLabel",
         "createdAt"
       ]
+    },
+    "MinutesInvite": {
+      "title": "MinutesInvite",
+      "description": "PII-free capability token enabling verified users with the secret link to join an open SharedMinutes as viewer or editor.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "minutesId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "minutesTitle": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "role": {
+          "type": "string",
+          "enum": ["viewer", "commenter", "editor"]
+        },
+        "isAttendee": {
+          "type": "boolean",
+          "description": "Whether joining via this invite link invites the user as a meeting attendee (requiring user confirmation)."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "createdByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "minutesId",
+        "minutesTitle",
+        "role",
+        "createdByUid",
+        "createdByName",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ArchivedMinutesEntry": {
+      "title": "ArchivedMinutesEntry",
+      "description": "Per-user archive marker hiding a personal or shared meeting minutes from the user's normal list into their personal archive view.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "archivedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "archivedAt"]
     }
   },
   "firestore": {
@@ -583,6 +704,10 @@
     "/users/{userId}/templates/{templateId}": {
       "schema": { "$ref": "#/entities/TemplateProfile" },
       "description": "Stores each user's saved letterhead and formatting template profiles."
+    },
+    "/users/{userId}/archivedMinutes/{minutesId}": {
+      "schema": { "$ref": "#/entities/ArchivedMinutesEntry" },
+      "description": "Stores per-user archive markers for meeting minutes moved into the user's personal archive."
     },
     "/groups/{groupId}": {
       "schema": { "$ref": "#/entities/MeetingGroup" },
@@ -603,6 +728,10 @@
     "/minutes/{minutesId}/changeLogs/{logId}": {
       "schema": { "$ref": "#/entities/MinutesChangeLog" },
       "description": "Stores immutable audit log entries for non-template changes on shared meeting minutes."
+    },
+    "/minutesInvites/{inviteToken}": {
+      "schema": { "$ref": "#/entities/MinutesInvite" },
+      "description": "Stores PII-free shareable invite links granting viewer or editor access to open meeting minutes."
     }
   }
 }

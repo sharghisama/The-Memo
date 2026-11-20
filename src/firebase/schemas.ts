@@ -6,6 +6,7 @@ import type {
   GroupMember,
   MeetingMinutesData,
   ParticipantInfo,
+  SavedMinutesFile,
   Signatory,
   TemplateConfig,
 } from '../types/minutes';
@@ -95,6 +96,33 @@ export function isValidFirestoreId(id: string): boolean {
   );
 }
 
+export function isValidInviteToken(token: string): boolean {
+  return (
+    typeof token === 'string' &&
+    token.length >= 16 &&
+    token.length <= BLUEPRINT_LIMITS.ID_MAX &&
+    BLUEPRINT_LIMITS.ID_PATTERN.test(token)
+  );
+}
+
+export function generateInviteToken(): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let randomPart = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(28);
+    crypto.getRandomValues(bytes);
+    for (let i = 0; i < bytes.length; i += 1) {
+      randomPart += alphabet[bytes[i] % alphabet.length];
+    }
+  } else {
+    while (randomPart.length < 28) {
+      randomPart += Math.random().toString(36).slice(2);
+    }
+    randomPart = randomPart.slice(0, 28);
+  }
+  return `inv_${randomPart}`;
+}
+
 export function sanitizeMinutesDataForFirestore(input: MeetingMinutesData): MeetingMinutesData {
   const normalized = normalizeMeetingMinutesDigits(input);
 
@@ -118,19 +146,32 @@ export function sanitizeMinutesDataForFirestore(input: MeetingMinutesData): Meet
           : rawPresent === false
             ? 'absent'
             : 'present';
+        const normalizedEmail = (a as { email?: string })?.email
+          ? normalizeEmail((a as { email?: string }).email)
+          : '';
+        const rawConfirmed = (a as { attendanceConfirmed?: boolean })?.attendanceConfirmed;
+        const attendanceConfirmed = normalizedEmail
+          ? typeof rawConfirmed === 'boolean'
+            ? rawConfirmed
+            : true
+          : false;
         return {
           id: clampPlainStr((a as { id?: string })?.id || `att-${idx}`, 80),
           name: clampStr((a as { name?: string })?.name, BLUEPRINT_LIMITS.PERSON_MAX),
           role: clampStr((a as { role?: string })?.role, BLUEPRINT_LIMITS.PERSON_MAX),
           status,
           present: status === 'present' || status === 'late',
-          isSignatory: Boolean((a as { isSignatory?: boolean })?.isSignatory),
-          email: (a as { email?: string })?.email ? normalizeEmail((a as { email?: string }).email) : '',
+          isSignatory: status === 'absent' ? false : Boolean((a as { isSignatory?: boolean })?.isSignatory),
+          email: normalizedEmail,
+          attendanceConfirmed,
         };
       }),
     signatories: (Array.isArray(normalized.signatories) && normalized.signatories.length > 0
       ? normalized.signatories
-      : (Array.isArray(normalized.attendees) ? normalized.attendees : []).filter((a: { isSignatory?: boolean }) => a?.isSignatory)
+      : (Array.isArray(normalized.attendees) ? normalized.attendees : []).filter(
+          (a: { isSignatory?: boolean; status?: string; present?: boolean }) =>
+            Boolean(a?.isSignatory) && a?.status !== 'absent' && !(!a?.status && a?.present === false)
+        )
     )
       .slice(0, BLUEPRINT_LIMITS.SIGNATORIES_MAX)
       .map((s, idx) => ({
@@ -357,6 +398,23 @@ export function sanitizeCommentText(raw: string): string {
   return clampStr(raw.trim(), BLUEPRINT_LIMITS.COMMENT_TEXT_MAX);
 }
 
+export function isUserSecretaryOfFile(
+  file: Pick<
+    SavedMinutesFile,
+    'source' | 'secretaryEmail' | 'creatorUid' | 'creatorEmail' | 'participantEmails'
+  >,
+  uid: string,
+  email: string
+): boolean {
+  if (file.source === 'personal') {
+    return Boolean(uid && file.creatorUid === uid);
+  }
+  const normEmail = normalizeEmail(email);
+  const activeSecEmail = normalizeEmail(file.secretaryEmail);
+  if (!normEmail || !activeSecEmail) return false;
+  return activeSecEmail === normEmail && file.participantEmails.includes(normEmail);
+}
+
 export function validateSharedMinutesPayload(payload: {
   id: string;
   fileName: string;
@@ -370,6 +428,8 @@ export function validateSharedMinutesPayload(payload: {
   creatorUid: string;
   creatorEmail: string;
   creatorName: string;
+  secretaryEmail?: string;
+  secretaryName?: string;
   chairpersonEmail: string;
   chairpersonName: string;
   participantEmails: string[];
@@ -389,6 +449,16 @@ export function validateSharedMinutesPayload(payload: {
   if (payload.creatorEmail.length < 3 || payload.creatorEmail.length > BLUEPRINT_LIMITS.EMAIL_MAX) {
     return 'ایمیل ایجادکننده معتبر نیست.';
   }
+  const activeSecretaryEmail =
+    typeof payload.secretaryEmail === 'string'
+      ? normalizeEmail(payload.secretaryEmail)
+      : normalizeEmail(payload.creatorEmail);
+  if (
+    activeSecretaryEmail &&
+    (activeSecretaryEmail.length < 3 || activeSecretaryEmail.length > BLUEPRINT_LIMITS.EMAIL_MAX)
+  ) {
+    return 'ایمیل دبیر جلسه معتبر نیست.';
+  }
   if (
     payload.chairpersonEmail &&
     (payload.chairpersonEmail.length < 3 ||
@@ -403,8 +473,8 @@ export function validateSharedMinutesPayload(payload: {
   ) {
     return 'فهرست ایمیل اعضای جلسه باید حداقل شامل ۱ و حداکثر ۶۰ عضو با ایمیل معتبر باشد.';
   }
-  if (!payload.participantEmails.includes(payload.creatorEmail)) {
-    return 'ایمیل ایجادکننده باید در فهرست اعضای جلسه قرار داشته باشد.';
+  if (activeSecretaryEmail && !payload.participantEmails.includes(activeSecretaryEmail)) {
+    return 'ایمیل دبیر جلسه باید در فهرست اعضای جلسه قرار داشته باشد.';
   }
   if (
     payload.participants.length < 1 ||
@@ -434,6 +504,7 @@ export interface QuorumAttendeeEntry {
   name: string;
   email: string;
   status: 'present' | 'late';
+  confirmed: boolean;
   approved: boolean;
   approvedAtLabel: string;
 }
@@ -445,6 +516,150 @@ export interface ApprovalQuorumStatus {
   remainingApprovals: number;
   canClose: boolean;
   presentEntries: QuorumAttendeeEntry[];
+}
+
+export function getNormalizedAttendanceStatus(
+  att: Attendee | undefined | null
+): 'present' | 'late' | 'absent' {
+  if (!att) return 'absent';
+  if (att.status === 'absent' || (!att.status && att.present === false)) return 'absent';
+  if (att.status === 'late') return 'late';
+  return 'present';
+}
+
+export function isAttendeePresentOrLate(att: Attendee | undefined | null): boolean {
+  if (!att) return false;
+  return getNormalizedAttendanceStatus(att) !== 'absent';
+}
+
+export function findLinkedAttendeeForEmail(
+  attendees: Attendee[] | undefined,
+  email: string
+): Attendee | null {
+  const norm = normalizeEmail(email);
+  if (!norm || !Array.isArray(attendees)) return null;
+  return attendees.find((att) => normalizeEmail(att.email || '') === norm) || null;
+}
+
+export function isUserConfirmedPresentOrLateAttendee(
+  attendees: Attendee[] | undefined,
+  email: string
+): boolean {
+  const linked = findLinkedAttendeeForEmail(attendees, email);
+  if (!linked) return false;
+  if (linked.attendanceConfirmed === false) return false;
+  return isAttendeePresentOrLate(linked);
+}
+
+/**
+ * Returns ONLY present or late attendees who are designated as signatories.
+ * Absent attendees and non-attendees never have signatory rights.
+ */
+export function resolveEffectiveSignatories(
+  attendees: Attendee[] | undefined,
+  legacySignatories?: Signatory[]
+): Array<{ id: string; name: string; role: string; email?: string }> {
+  const attList = Array.isArray(attendees) ? attendees : [];
+  if (attList.length === 0) return [];
+
+  const explicitSignatories = attList.filter(
+    (a) => Boolean(a.isSignatory) && isAttendeePresentOrLate(a)
+  );
+  if (explicitSignatories.length > 0) {
+    return explicitSignatories.map((a) => ({
+      id: a.id,
+      name: a.name,
+      role: a.role,
+      email: a.email,
+    }));
+  }
+
+  // Legacy fallback: ONLY if none of the attendees have an explicit boolean `isSignatory` flag
+  const hasExplicitFlags = attList.some((a) => typeof a.isSignatory === 'boolean');
+  if (!hasExplicitFlags && Array.isArray(legacySignatories) && legacySignatories.length > 0) {
+    return legacySignatories
+      .filter((s) => {
+        const sEmail = normalizeEmail(s.email || '');
+        const sName = normalizePersonKey(s.name);
+        const match = attList.find(
+          (at) =>
+            (sEmail && normalizeEmail(at.email || '') === sEmail) ||
+            (sName && normalizePersonKey(at.name) === sName)
+        );
+        return Boolean(match && isAttendeePresentOrLate(match));
+      })
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        role: s.role,
+        email: s.email,
+      }));
+  }
+
+  return [];
+}
+
+/**
+ * Returns true ONLY when substantive meeting minutes content changed
+ * (title, metadata, agendaItems, summary, resolutions, decisions, nextMeeting).
+ * Adding/removing participants/attendees, matching emails, toggling signatories,
+ * or tweaking visual layout does NOT count as content change.
+ */
+export function hasMinutesContentChanged(
+  prevMinutes: MeetingMinutesData,
+  nextMinutes: MeetingMinutesData
+): boolean {
+  const prev = sanitizeMinutesDataForFirestore(prevMinutes);
+  const next = sanitizeMinutesDataForFirestore(nextMinutes);
+  const pickContent = (m: MeetingMinutesData) => ({
+    title: m.title,
+    documentNumber: m.documentNumber,
+    date: m.date,
+    startTime: m.startTime,
+    endTime: m.endTime,
+    location: m.location,
+    attachment: m.attachment,
+    chairperson: m.chairperson,
+    secretary: m.secretary,
+    agendaItems: m.agendaItems.map((a) => a.text),
+    summary: m.summary,
+    resolutions: m.resolutions.map((r) => r.text),
+    decisions: m.decisions.map((d) => ({
+      title: d.title,
+      owner: d.owner,
+      deadline: d.deadline,
+      status: d.status,
+    })),
+    nextMeeting: m.nextMeeting,
+  });
+  return JSON.stringify(pickContent(prev)) !== JSON.stringify(pickContent(next));
+}
+
+/**
+ * Detects linked attendees whose attendance status (حاضر / با تأخیر / غایب)
+ * was changed by the Secretary between saved and incoming attendee lists.
+ */
+export function getAttendanceStatusChangedEmails(
+  prevAttendees: Attendee[] | undefined,
+  nextAttendees: Attendee[] | undefined
+): string[] {
+  const prevList = Array.isArray(prevAttendees) ? prevAttendees : [];
+  const nextList = Array.isArray(nextAttendees) ? nextAttendees : [];
+  const changed: string[] = [];
+
+  for (const prevAtt of prevList) {
+    const email = normalizeEmail(prevAtt.email || '');
+    if (!email) continue;
+    const nextMatch = nextList.find((a) => normalizeEmail(a.email || '') === email);
+    if (!nextMatch) continue;
+    if (getNormalizedAttendanceStatus(prevAtt) !== getNormalizedAttendanceStatus(nextMatch)) {
+      if (!changed.includes(email)) {
+        changed.push(email);
+      }
+    }
+  }
+
+  return changed;
 }
 
 function normalizePersonKey(val: string | undefined): string {
@@ -462,36 +677,16 @@ function normalizePersonKey(val: string | undefined): string {
  * Computes whether at least 2/3 of the present attendees (حاضرین و با تأخیر)
  * defined in the minutes have approved it.
  * Uses exact integer arithmetic (approvedCount * 3 >= totalPresent * 2).
+ * Approval matching relies strictly on email linkage so unlinked names never carry an email's approval.
  */
 export function computeApprovalQuorum(
   attendees: Attendee[] | undefined,
   approvals: Array<{ email: string; name?: string; approvedAtLabel?: string }>,
-  participants?: ParticipantInfo[],
-  signatories?: Signatory[]
+  _participants?: ParticipantInfo[],
+  _signatories?: Signatory[]
 ): ApprovalQuorumStatus {
-  const participantByName = new Map<string, string>();
-  for (const p of participants || []) {
-    const em = normalizeEmail(p.email);
-    if (!em) continue;
-    const nKey = normalizePersonKey(p.name);
-    if (nKey && !participantByName.has(nKey)) {
-      participantByName.set(nKey, em);
-    }
-    participantByName.set(em, em);
-  }
-
-  const signatoryByName = new Map<string, string>();
-  for (const s of signatories || []) {
-    const em = normalizeEmail(s.email || '');
-    const nKey = normalizePersonKey(s.name);
-    if (em && nKey && !signatoryByName.has(nKey)) {
-      signatoryByName.set(nKey, em);
-    }
-  }
-
   const normalizedApprovals = (approvals || []).map((a) => ({
     email: normalizeEmail(a.email),
-    nameKey: normalizePersonKey(a.name),
     approvedAtLabel: a.approvedAtLabel || '',
   }));
 
@@ -504,34 +699,27 @@ export function computeApprovalQuorum(
     );
     if (!hasIdentity) continue;
 
-    const isAbsent = att.status === 'absent' || (!att.status && att.present === false);
-    if (isAbsent) continue;
+    if (!isAttendeePresentOrLate(att)) continue;
 
     const attNameNorm = normalizePersonKey(att.name);
-    let resolvedEmail = normalizeEmail(att.email || '');
-    if (!resolvedEmail && att.name && isValidEmailFormat(att.name)) {
-      resolvedEmail = normalizeEmail(att.name);
-    }
-    if (!resolvedEmail && attNameNorm) {
-      resolvedEmail =
-        participantByName.get(attNameNorm) || signatoryByName.get(attNameNorm) || '';
-    }
+    const resolvedEmail = normalizeEmail(att.email || '');
+    const matchedApproval = resolvedEmail
+      ? normalizedApprovals.find((app) => app.email === resolvedEmail)
+      : undefined;
+    const isConfirmed = Boolean(
+      resolvedEmail && (att.attendanceConfirmed !== false || matchedApproval)
+    );
 
-    const dedupeKey = resolvedEmail || `name:${attNameNorm}`;
+    const dedupeKey = resolvedEmail || `id:${att.id || attNameNorm}`;
     if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);
-
-    const matchedApproval = normalizedApprovals.find((app) => {
-      if (resolvedEmail && app.email === resolvedEmail) return true;
-      if (attNameNorm && app.nameKey && app.nameKey === attNameNorm) return true;
-      return false;
-    });
 
     presentEntries.push({
       key: dedupeKey,
       name: toPersianDigits((att.name || '').trim() || resolvedEmail),
       email: resolvedEmail,
       status: att.status === 'late' ? 'late' : 'present',
+      confirmed: isConfirmed,
       approved: Boolean(matchedApproval),
       approvedAtLabel: matchedApproval?.approvedAtLabel || '',
     });

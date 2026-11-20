@@ -6,14 +6,24 @@ import {
   Clock,
   History,
   Lock,
+  LogOut,
   MessageSquare,
   MessageSquarePlus,
   Pencil,
+  Save,
   Send,
   ShieldCheck,
   Trash2,
+  UserCheck,
 } from 'lucide-react';
-import { computeApprovalQuorum, normalizeEmail } from '../firebase/schemas';
+import {
+  computeApprovalQuorum,
+  findLinkedAttendeeForEmail,
+  getNormalizedAttendanceStatus,
+  isAttendeePresentOrLate,
+  normalizeEmail,
+  resolveEffectiveSignatories,
+} from '../firebase/schemas';
 import type {
   Attendee,
   CommentSectionKey,
@@ -34,7 +44,12 @@ export interface DocumentCollaborationContext {
   status: MinutesStatus;
   currentUserUid: string;
   currentUserEmail: string;
+  currentUserName?: string;
   isSecretary: boolean;
+  isEditor?: boolean;
+  canComment?: boolean;
+  secretaryEmail?: string;
+  secretaryName?: string;
   creatorEmail?: string;
   creatorName?: string;
   createdAtLabel: string;
@@ -53,6 +68,9 @@ export interface DocumentCollaborationContext {
   onDeleteComment: (commentId: string) => Promise<void>;
   onApproveMinutes: () => Promise<void>;
   onCloseMinutes: () => Promise<void>;
+  onConfirmMyAttendance?: () => Promise<void>;
+  onUpdateMyAttendeeProfile?: (profile: { name: string; role: string }) => Promise<void>;
+  onUnlinkMyAttendance?: () => Promise<void>;
 }
 
 export type EditableSectionKey =
@@ -127,12 +145,19 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [changeLogExpanded, setChangeLogExpanded] = useState(false);
+  const [selfEditOpen, setSelfEditOpen] = useState(false);
+  const [selfEditName, setSelfEditName] = useState('');
+  const [selfEditRole, setSelfEditRole] = useState('');
+  const [selfActionBusy, setSelfActionBusy] = useState(false);
+  const [confirmUnlinkOpen, setConfirmUnlinkOpen] = useState(false);
   const articleRef = useRef<HTMLElement | null>(null);
   const [articleHeight, setArticleHeight] = useState<number>(0);
 
   useEffect(() => {
     setConfirmApproveOpen(false);
     setConfirmCloseOpen(false);
+    setSelfEditOpen(false);
+    setConfirmUnlinkOpen(false);
     setActionError(null);
     setChangeLogExpanded(false);
   }, [collaboration?.minutesId]);
@@ -223,21 +248,30 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
       ).length
     : 0;
 
-  const isSecretaryEligibleInQuorum = Boolean(
-    approvalQuorum &&
-      normalizedMyEmail &&
-      approvalQuorum.presentEntries.some((entry) => entry.email === normalizedMyEmail)
+  const myLinkedAttendee = canInteractShared
+    ? findLinkedAttendeeForEmail(effectiveQuorumAttendees, normalizedMyEmail)
+    : null;
+
+  useEffect(() => {
+    setConfirmUnlinkOpen(false);
+    setSelfEditOpen(false);
+    setActionError(null);
+  }, [collaboration?.minutesId, myLinkedAttendee?.id]);
+
+  const isCurrentUserPresentAttendee = Boolean(
+    canInteractShared && myLinkedAttendee && isAttendeePresentOrLate(myLinkedAttendee)
   );
+
+  const isSecretaryEligibleInQuorum = isCurrentUserPresentAttendee;
+  const canUserComment = Boolean(collaboration && collaboration.canComment !== false);
 
   const findApprovalForSignatory = (sig: { name: string; email?: string }) => {
     if (!canInteractShared) return undefined;
     const sigEmail = normalizeEmail(sig.email || '');
-    const sigNameNorm = toPersianDigits(sig.name || '').replace(/\s+/g, ' ').trim();
-    return collaboration!.approvals.find((a) => {
-      if (sigEmail && a.email === sigEmail) return true;
-      const appNameNorm = toPersianDigits(a.name || '').replace(/\s+/g, ' ').trim();
-      return Boolean(sigNameNorm && appNameNorm && appNameNorm === sigNameNorm);
-    });
+    if (!sigEmail) return undefined;
+    const linkedAtt = findLinkedAttendeeForEmail(effectiveQuorumAttendees, sigEmail);
+    if (linkedAtt && !isAttendeePresentOrLate(linkedAtt)) return undefined;
+    return collaboration!.approvals.find((a) => a.email === sigEmail);
   };
 
   const handleSubmitSectionComment = async (sectionKey: CommentSectionKey) => {
@@ -294,7 +328,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
       <div className="no-print mt-3 pt-2.5 border-t border-dashed border-slate-200 text-xs font-vazirmatn">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3">
-            {!isClosed && (
+            {!isClosed && canUserComment && (
               <button
                 type="button"
                 onClick={() => {
@@ -331,7 +365,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
           </div>
         </div>
 
-        {isComposerOpen && !isClosed && (
+        {isComposerOpen && !isClosed && canUserComment && (
           <div className="mt-2.5 rounded-md border border-blue-200 bg-blue-50/50 p-2.5 space-y-2">
             <textarea
               rows={2}
@@ -896,7 +930,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
               );
             }
 
-            if (section.id === 'signatories' && (data.signatories.length > 0 || canInteractShared)) {
+            if (section.id === 'signatories') {
               const gridColsClass =
                 config.signatureColumns === 2
                   ? 'grid-cols-2'
@@ -904,29 +938,11 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                     ? 'grid-cols-4'
                     : 'grid-cols-3';
 
-              const signatoryAttendees = (data.attendees || []).filter(
-                (a) => a.isSignatory && a.status !== 'absent' && a.present !== false
+              const displayedSignatories = resolveEffectiveSignatories(
+                data.attendees,
+                data.signatories
               );
-              const displayedSignatories =
-                signatoryAttendees.length > 0
-                  ? signatoryAttendees.map((a) => ({ id: a.id, name: a.name, role: a.role, email: a.email }))
-                  : data.signatories.length > 0
-                    ? data.signatories.filter((s: { name?: string; email?: string }) => {
-                        const attMatch = (data.attendees || []).find(
-                          (at) => at.email && s.email && normalizeEmail(at.email) === normalizeEmail(s.email)
-                        );
-                        return !attMatch || (attMatch.status !== 'absent' && attMatch.present !== false);
-                      })
-                    : (collaboration?.participants || []).map((p, idx) => ({
-                        id: `part-${idx}`,
-                        name: p.name || p.email,
-                        role:
-                          collaboration?.creatorEmail &&
-                          normalizeEmail(p.email) === normalizeEmail(collaboration.creatorEmail)
-                            ? 'دبیر جلسه'
-                            : 'عضو جلسه',
-                        email: p.email,
-                      }));
+              if (displayedSignatories.length === 0) return null;
 
               return (
                 <section key={section.id} className="mt-2">
@@ -1077,19 +1093,255 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                 </div>
               )}
 
+              {/* Pending Attendee Confirmation Banner */}
+              {!isClosed &&
+                myLinkedAttendee &&
+                myLinkedAttendee.attendanceConfirmed === false &&
+                collaboration.onConfirmMyAttendance && (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 p-3 space-y-2">
+                    <div className="flex items-start gap-2 text-[11px] text-amber-950 leading-relaxed">
+                      <UserCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        دبیر جلسه وضعیت شما را به‌صورت{' '}
+                        <strong>
+                          «{getNormalizedAttendanceStatus(myLinkedAttendee) === 'absent'
+                            ? 'غایب'
+                            : getNormalizedAttendanceStatus(myLinkedAttendee) === 'late'
+                              ? 'با تأخیر'
+                              : 'حاضر'}»
+                        </strong>{' '}
+                        در ردیف{' '}
+                        <strong>
+                          «{toPersianDigits(myLinkedAttendee.name || normalizedMyEmail)}»
+                        </strong>{' '}
+                        ثبت کرده است.
+                        {isAttendeePresentOrLate(myLinkedAttendee)
+                          ? ' می‌توانید حضور خود را تایید کنید یا مستقیماً با زدن دکمه «این صورت‌جلسه مورد تایید من است» در پایین، همزمان حضور و محتوای صورت‌جلسه را تایید نمایید.'
+                          : ' آیا این وضعیت را تایید می‌کنید؟'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={selfActionBusy}
+                        onClick={async () => {
+                          setActionError(null);
+                          setSelfActionBusy(true);
+                          try {
+                            await collaboration.onConfirmMyAttendance!();
+                          } catch (err) {
+                            setActionError(
+                              err instanceof Error ? err.message : 'خطا در تایید حضور'
+                            );
+                          } finally {
+                            setSelfActionBusy(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded bg-emerald-700 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        بله، حضورم را تایید می‌کنم
+                      </button>
+                      {collaboration.onUnlinkMyAttendance && (
+                        <button
+                          type="button"
+                          disabled={selfActionBusy}
+                          onClick={async () => {
+                            setActionError(null);
+                            setSelfActionBusy(true);
+                            try {
+                              await collaboration.onUnlinkMyAttendance!();
+                            } catch (err) {
+                              setActionError(
+                                err instanceof Error ? err.message : 'خطا در رد حضور'
+                              );
+                            } finally {
+                              setSelfActionBusy(false);
+                            }
+                          }}
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:opacity-60"
+                        >
+                          خیر، رد و قطع ارتباط
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+              {/* Quick Self-Service Controls for Confirmed Linked Attendee (Present, Late, or Absent) while Open */}
+              {!isClosed &&
+                myLinkedAttendee &&
+                myLinkedAttendee.attendanceConfirmed !== false &&
+                (collaboration.onUpdateMyAttendeeProfile || collaboration.onUnlinkMyAttendance) && (
+                  <div className="rounded-md border border-slate-200 bg-white p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex items-center gap-1.5 text-slate-700">
+                        <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
+                        <span>
+                          ثبت‌شده در فهرست حضار:{' '}
+                          <strong>{toPersianDigits(myLinkedAttendee.name)}</strong>
+                          {myLinkedAttendee.role
+                            ? ` (${toPersianDigits(myLinkedAttendee.role)})`
+                            : ''}
+                          {' — '}
+                          <span className="font-semibold">
+                            {myLinkedAttendee.status === 'absent' ||
+                            (!myLinkedAttendee.status && myLinkedAttendee.present === false)
+                              ? 'غایب'
+                              : myLinkedAttendee.status === 'late'
+                                ? 'با تأخیر'
+                                : 'حاضر'}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {collaboration.onUpdateMyAttendeeProfile && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelfEditName(myLinkedAttendee.name || '');
+                              setSelfEditRole(myLinkedAttendee.role || '');
+                              setSelfEditOpen((prev) => !prev);
+                              setConfirmUnlinkOpen(false);
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            ویرایش نام و سمت من
+                          </button>
+                        )}
+                        {collaboration.onUnlinkMyAttendance && !confirmUnlinkOpen && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmUnlinkOpen(true);
+                              setSelfEditOpen(false);
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-red-200 bg-white px-2 py-0.5 text-[10.5px] font-medium text-red-700 hover:bg-red-50"
+                          >
+                            <LogOut className="w-3 h-3" />
+                            خروج از نقش حضار
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {selfEditOpen && collaboration.onUpdateMyAttendeeProfile && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+                        <input
+                          type="text"
+                          value={selfEditName}
+                          onChange={(e) => handlePersianDigitInput(e, setSelfEditName)}
+                          placeholder="نام و نام خانوادگی"
+                          className="flex-1 min-w-[140px] rounded border border-slate-300 px-2 py-1 text-[11px] focus:border-blue-600 focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={selfEditRole}
+                          onChange={(e) => handlePersianDigitInput(e, setSelfEditRole)}
+                          placeholder="سمت / عنوان"
+                          className="w-36 rounded border border-slate-300 px-2 py-1 text-[11px] focus:border-blue-600 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={selfActionBusy || !selfEditName.trim()}
+                          onClick={async () => {
+                            setActionError(null);
+                            setSelfActionBusy(true);
+                            try {
+                              await collaboration.onUpdateMyAttendeeProfile!({
+                                name: selfEditName,
+                                role: selfEditRole,
+                              });
+                              setSelfEditOpen(false);
+                            } catch (err) {
+                              setActionError(
+                                err instanceof Error ? err.message : 'خطا در ویرایش مشخصات'
+                              );
+                            } finally {
+                              setSelfActionBusy(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                        >
+                          <Save className="w-3 h-3" />
+                          ذخیره
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelfEditOpen(false)}
+                          className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50"
+                        >
+                          بستن
+                        </button>
+                      </div>
+                    )}
+
+                    {confirmUnlinkOpen && collaboration.onUnlinkMyAttendance && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-[11px] text-red-950">
+                        <span>
+                          با خروج از نقش حضار (قبل از بسته شدن صورت‌جلسه)، ارتباط ایمیل شما قطع و تاییدیه ثبت‌شده حذف می‌شود. ادامه می‌دهید؟
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={selfActionBusy}
+                            onClick={async () => {
+                              setActionError(null);
+                              setSelfActionBusy(true);
+                              try {
+                                await collaboration.onUnlinkMyAttendance!();
+                                setConfirmUnlinkOpen(false);
+                              } catch (err) {
+                                setActionError(
+                                  err instanceof Error ? err.message : 'خطا در خروج از نقش حضار'
+                                );
+                              } finally {
+                                setSelfActionBusy(false);
+                              }
+                            }}
+                            className="rounded bg-red-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-800 disabled:opacity-50"
+                          >
+                            بله، خروج از حضار
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmUnlinkOpen(false)}
+                            className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700"
+                          >
+                            انصراف
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                {/* Member Approval Action (allowed both before and after closing) */}
+                {/* Member Approval Action (allowed for present & late attendees; confirms both content and attendance) */}
                 {myApproval ? (
                   <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
                     <ShieldCheck className="w-4 h-4 text-emerald-700" />
                     <span>
-                      شما این صورت‌جلسه را تایید کرده‌اید (ثبت دائم و غیرقابل تغییر)
+                      {isClosed
+                        ? 'محتوای صورت‌جلسه و حضور شما تایید شده است (ثبت دائم روی سند بسته)'
+                        : 'محتوای صورت‌جلسه و حضور شما تایید شده است (با تغییر محتوا یا تغییر وضعیت حضورتان توسط دبیر نیاز به تایید مجدد خواهد بود)'}
                     </span>
+                  </div>
+                ) : !isCurrentUserPresentAttendee ? (
+                  <div className="text-[11px] text-slate-600 leading-relaxed">
+                    {myLinkedAttendee && getNormalizedAttendanceStatus(myLinkedAttendee) === 'absent'
+                      ? 'تایید و امضای صورت‌جلسه تنها برای حضار (حاضر و با تأخیر) فعال است؛ وضعیت شما در این جلسه «غایب» ثبت شده است.'
+                      : approvalQuorum && approvalQuorum.totalPresent === 0
+                        ? 'فهرست حضار جلسه هنوز ثبت نشده است؛ پس از ثبت حضور شما توسط دبیر در بخش «اعضای جلسه»، امکان تایید صورت‌جلسه فعال می‌شود.'
+                        : 'تایید صورت‌جلسه تنها برای اعضای حاضر یا با تأخیر که ایمیل آن‌ها در فهرست حضار متصل شده فعال است.'}
                   </div>
                 ) : confirmApproveOpen ? (
                   <div className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2">
                     <span className="text-[11px] font-medium text-emerald-950">
-                      تایید شما به‌صورت دائم ثبت می‌شود و پس از ثبت قابل لغو یا تغییر نخواهد بود. آیا از تایید نهایی این صورت‌جلسه مطمئن هستید؟
+                      {isClosed
+                        ? `با تایید صورت‌جلسه، هم محتوای صورت‌جلسه و هم حضور شما (${getNormalizedAttendanceStatus(myLinkedAttendee) === 'late' ? 'با تأخیر' : 'حاضر'}) به‌صورت دائم ثبت می‌شود. تایید می‌کنید؟`
+                        : `با تایید صورت‌جلسه، هم محتوای صورت‌جلسه و هم حضور شما (${getNormalizedAttendanceStatus(myLinkedAttendee) === 'late' ? 'با تأخیر' : 'حاضر'}) در این جلسه به‌طور همزمان تایید و ثبت می‌شود. تایید شود؟`}
                     </span>
                     <button
                       type="button"
@@ -1098,7 +1350,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                       className="inline-flex items-center gap-1 rounded bg-emerald-700 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
                     >
                       <ShieldCheck className="w-3.5 h-3.5" />
-                      {approving ? 'در حال ثبت...' : 'بله، تایید نهایی شود'}
+                      {approving ? 'در حال ثبت...' : 'بله، تایید محتوا و حضور'}
                     </button>
                     <button
                       type="button"
@@ -1121,7 +1373,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                       className="inline-flex items-center gap-2 rounded-md bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
                     >
                       <ShieldCheck className="w-4 h-4" />
-                      این صورت‌جلسه مورد تایید من است
+                      این صورت‌جلسه مورد تایید من است (تایید محتوا و حضور)
                     </button>
                     {isClosed && (
                       <span className="text-[11px] text-slate-600">
