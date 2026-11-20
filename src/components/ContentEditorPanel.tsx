@@ -15,6 +15,7 @@ import mammoth from 'mammoth';
 import type { EditableSectionKey } from './DocumentPreview';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import type {
+  AttendeeStatus,
   DecisionStatus,
   MeetingMinutesData,
 } from '../types/minutes';
@@ -305,6 +306,9 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
     setParseError(null);
     setParseSuccess(null);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 150000);
+
     try {
       const res = await fetch('/api/parse-minutes', {
         method: 'POST',
@@ -314,6 +318,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           organizationName,
           targetSections: activeSmartTopics,
         }),
+        signal: controller.signal,
       });
 
       const payload = await readApiJson<{ data?: any; error?: string }>(
@@ -321,36 +326,53 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         'خطا در تبدیل صورت‌جلسه'
       );
 
-      const p = payload.data || {};
+      const p = payload.data && typeof payload.data === 'object' ? payload.data : {};
+      const asStr = (val: unknown): string => (typeof val === 'string' ? val : '');
       const validStatuses: DecisionStatus[] = ['مصوب', 'در حال پیگیری', 'نیاز به بررسی'];
       const isTopicSelected = (topicId: SmartConvertTopicId) =>
         selectedSmartTarget === 'all' || selectedSmartTarget === topicId;
       const isAppend = smartConvertMode === 'append';
 
-      const parsedAttendees = Array.isArray(p.attendees)
-        ? p.attendees
-            .filter((a: { name?: string }) => Boolean(a?.name && String(a.name).trim()))
-            .map((a: { name?: string; role?: string; present?: boolean }) => ({
-              id: makeId('att'),
-              name: a.name || '',
-              role: a.role || '',
-              present: a.present !== false,
-            }))
-        : [];
-
-      const parsedSignatories = Array.isArray(p.signatories)
+      const parsedSignatories: Array<{ id: string; name: string; role: string }> = Array.isArray(
+        p.signatories
+      )
         ? p.signatories
             .filter((s: { name?: string }) => Boolean(s?.name && String(s.name).trim()))
             .map((s: { name?: string; role?: string }) => ({
               id: makeId('sig'),
-              name: s.name || '',
-              role: s.role || '',
+              name: asStr(s.name).trim(),
+              role: asStr(s.role).trim(),
             }))
+        : [];
+
+      const signatoryNameSet = new Set(
+        parsedSignatories.map((s) => s.name.trim().toLowerCase()).filter(Boolean)
+      );
+
+      const parsedAttendees = Array.isArray(p.attendees)
+        ? p.attendees
+            .filter((a: { name?: string }) => Boolean(a?.name && String(a.name).trim()))
+            .map((a: { name?: string; role?: string; present?: boolean }) => {
+              const name = asStr(a.name).trim();
+              const isPresent = a.present !== false;
+              const status: AttendeeStatus = isPresent ? 'present' : 'absent';
+              const isSignatory =
+                isPresent &&
+                (signatoryNameSet.size === 0 || signatoryNameSet.has(name.toLowerCase()));
+              return {
+                id: makeId('att'),
+                name,
+                role: asStr(a.role).trim(),
+                present: isPresent,
+                status,
+                isSignatory,
+              };
+            })
         : [];
 
       const parsedAgenda = Array.isArray(p.agendaItems)
         ? p.agendaItems
-            .map((text: string) => String(text).trim())
+            .map((text: unknown) => String(text ?? '').trim())
             .filter(Boolean)
             .map((text: string) => ({
               id: makeId('ag'),
@@ -360,7 +382,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
 
       const parsedResolutions = Array.isArray(p.resolutions)
         ? p.resolutions
-            .map((text: string) => String(text).trim())
+            .map((text: unknown) => String(text ?? '').trim())
             .filter(Boolean)
             .map((text: string) => ({
               id: makeId('res'),
@@ -374,9 +396,9 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
             .map(
               (d: { title?: string; owner?: string; deadline?: string; status?: string }) => ({
                 id: makeId('dec'),
-                title: d.title || '',
-                owner: d.owner || '',
-                deadline: d.deadline || '',
+                title: asStr(d.title).trim(),
+                owner: asStr(d.owner).trim(),
+                deadline: asStr(d.deadline).trim(),
                 status: validStatuses.includes(d.status as DecisionStatus)
                   ? (d.status as DecisionStatus)
                   : ('مصوب' as DecisionStatus),
@@ -388,32 +410,32 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
 
       if (isTopicSelected('metadata')) {
         if (isAppend) {
-          nextData.title = p.title?.trim() || data.title;
-          nextData.documentNumber = p.documentNumber?.trim() || data.documentNumber;
-          nextData.date = p.date?.trim() || data.date;
-          nextData.startTime = p.startTime?.trim() || data.startTime;
-          nextData.endTime = p.endTime?.trim() || data.endTime;
-          nextData.location = p.location?.trim() || data.location;
-          nextData.attachment = p.attachment?.trim() || data.attachment;
-          nextData.chairperson = p.chairperson?.trim() || data.chairperson;
-          nextData.secretary = p.secretary?.trim() || data.secretary;
+          nextData.title = asStr(p.title).trim() || data.title || '';
+          nextData.documentNumber = asStr(p.documentNumber).trim() || data.documentNumber || '';
+          nextData.date = asStr(p.date).trim() || data.date || '';
+          nextData.startTime = asStr(p.startTime).trim() || data.startTime || '';
+          nextData.endTime = asStr(p.endTime).trim() || data.endTime || '';
+          nextData.location = asStr(p.location).trim() || data.location || '';
+          nextData.attachment = asStr(p.attachment).trim() || data.attachment || '';
+          nextData.chairperson = asStr(p.chairperson).trim() || data.chairperson || '';
+          nextData.secretary = asStr(p.secretary).trim() || data.secretary || '';
         } else {
-          nextData.title = p.title || data.title;
-          nextData.documentNumber = p.documentNumber ?? '';
-          nextData.date = p.date ?? '';
-          nextData.startTime = p.startTime ?? '';
-          nextData.endTime = p.endTime ?? '';
-          nextData.location = p.location ?? '';
-          nextData.attachment = p.attachment ?? '';
-          nextData.chairperson = p.chairperson ?? '';
-          nextData.secretary = p.secretary ?? '';
+          nextData.title = asStr(p.title).trim() || data.title || '';
+          nextData.documentNumber = asStr(p.documentNumber).trim();
+          nextData.date = asStr(p.date).trim();
+          nextData.startTime = asStr(p.startTime).trim();
+          nextData.endTime = asStr(p.endTime).trim();
+          nextData.location = asStr(p.location).trim();
+          nextData.attachment = asStr(p.attachment).trim();
+          nextData.chairperson = asStr(p.chairperson).trim();
+          nextData.secretary = asStr(p.secretary).trim();
         }
       }
 
       if (isTopicSelected('attendees')) {
         if (isAppend) {
-          const existingAtt = data.attendees.filter((a) => a.name.trim() !== '');
-          const existingSig = data.signatories.filter((s) => s.name.trim() !== '');
+          const existingAtt = (data.attendees || []).filter((a) => (a.name || '').trim() !== '');
+          const existingSig = (data.signatories || []).filter((s) => (s.name || '').trim() !== '');
           if (parsedAttendees.length > 0) {
             nextData.attendees = [...existingAtt, ...parsedAttendees];
           }
@@ -427,18 +449,21 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       }
 
       if (isTopicSelected('agenda')) {
-        const existingAgenda = data.agendaItems.filter((item) => item.text.trim() !== '');
+        const existingAgenda = (data.agendaItems || []).filter(
+          (item) => (item.text || '').trim() !== ''
+        );
         nextData.agendaItems = isAppend
           ? [...existingAgenda, ...parsedAgenda]
           : parsedAgenda;
       }
 
       if (isTopicSelected('summary')) {
-        const incomingSummary = (p.summary ?? '').trim();
+        const incomingSummary = asStr(p.summary).trim();
         if (isAppend) {
           if (incomingSummary) {
-            nextData.summary = data.summary.trim()
-              ? `${data.summary.trim()}\n\n${incomingSummary}`
+            const currentSummary = (data.summary || '').trim();
+            nextData.summary = currentSummary
+              ? `${currentSummary}\n\n${incomingSummary}`
               : incomingSummary;
           }
         } else {
@@ -447,25 +472,30 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       }
 
       if (isTopicSelected('resolutions')) {
-        const existingRes = data.resolutions.filter((item) => item.text.trim() !== '');
+        const existingRes = (data.resolutions || []).filter(
+          (item) => (item.text || '').trim() !== ''
+        );
         nextData.resolutions = isAppend
           ? [...existingRes, ...parsedResolutions]
           : parsedResolutions;
       }
 
       if (isTopicSelected('decisions')) {
-        const existingDec = data.decisions.filter((item) => item.title.trim() !== '');
+        const existingDec = (data.decisions || []).filter(
+          (item) => (item.title || '').trim() !== ''
+        );
         nextData.decisions = isAppend
           ? [...existingDec, ...parsedDecisions]
           : parsedDecisions;
       }
 
       if (isTopicSelected('nextMeeting')) {
-        const incomingNext = (p.nextMeeting ?? '').trim();
+        const incomingNext = asStr(p.nextMeeting).trim();
         if (isAppend) {
           if (incomingNext) {
-            nextData.nextMeeting = data.nextMeeting.trim()
-              ? `${data.nextMeeting.trim()}\n${incomingNext}`
+            const currentNext = (data.nextMeeting || '').trim();
+            nextData.nextMeeting = currentNext
+              ? `${currentNext}\n${incomingNext}`
               : incomingNext;
           }
         } else {
@@ -482,8 +512,15 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       );
       setShowFullEditor(true);
     } catch (err: unknown) {
-      setParseError(err instanceof Error ? err.message : 'خطا در ارتباط با سرور');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setParseError(
+          'زمان پردازش هوشمند به پایان رسید. لطفاً چند لحظه دیگر دوباره تلاش کنید.'
+        );
+      } else {
+        setParseError(err instanceof Error ? err.message : 'خطا در ارتباط با سرور');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setIsParsing(false);
     }
   };

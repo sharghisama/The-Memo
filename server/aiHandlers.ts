@@ -75,25 +75,233 @@ function parseModelJson<T>(rawText: string): T {
   }
 }
 
+const FIXED_TEXT_MODEL = 'gemini-3.1-flash-lite';
+
+function extractErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err || '');
+  }
+}
+
+function isTransientAiError(err: unknown): boolean {
+  const msg = extractErrorMessage(err).toUpperCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('HIGH DEMAND') ||
+    msg.includes('OVERLOADED') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('AI_REQUEST_TIMEOUT') ||
+    msg.includes('504') ||
+    msg.includes('502') ||
+    msg.includes('INTERNAL') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('FETCH FAILED')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function nextWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('AI_REQUEST_TIMEOUT'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function generateTextViaStream(
+  ai: GoogleGenAI,
+  params: {
+    model: string;
+    contents: string;
+    systemInstruction: string;
+    thinkingLevel: ThinkingLevel;
+    responseMimeType: string;
+    responseSchema: Record<string, unknown>;
+    firstChunkTimeoutMs: number;
+    idleChunkTimeoutMs: number;
+    totalTimeoutMs: number;
+  }
+): Promise<string> {
+  const startedAt = Date.now();
+  const stream = await nextWithTimeout(
+    ai.models.generateContentStream({
+      model: params.model,
+      contents: params.contents,
+      config: {
+        systemInstruction: params.systemInstruction,
+        thinkingConfig: { thinkingLevel: params.thinkingLevel },
+        responseMimeType: params.responseMimeType,
+        responseSchema: params.responseSchema,
+      },
+    }),
+    params.firstChunkTimeoutMs
+  );
+
+  const iterator = stream[Symbol.asyncIterator]();
+  const parts: string[] = [];
+  let gotFirstChunk = false;
+
+  while (true) {
+    const elapsed = Date.now() - startedAt;
+    const remainingTotal = params.totalTimeoutMs - elapsed;
+    if (remainingTotal <= 0) {
+      throw new Error('AI_REQUEST_TIMEOUT');
+    }
+
+    const stepTimeout = Math.min(
+      gotFirstChunk ? params.idleChunkTimeoutMs : params.firstChunkTimeoutMs,
+      remainingTotal
+    );
+
+    const nextResult = await nextWithTimeout(iterator.next(), stepTimeout);
+    if (nextResult.done) {
+      break;
+    }
+
+    gotFirstChunk = true;
+    const chunkText = nextResult.value?.text;
+    if (typeof chunkText === 'string' && chunkText.length > 0) {
+      parts.push(chunkText);
+    }
+  }
+
+  return parts.join('');
+}
+
+async function generateContentWithFallback(
+  ai: GoogleGenAI,
+  options: {
+    contents: string;
+    systemInstruction: string;
+    thinkingLevel: ThinkingLevel;
+    responseMimeType: string;
+    responseSchema: Record<string, unknown>;
+    firstChunkTimeoutMs?: number;
+    idleChunkTimeoutMs?: number;
+    totalTimeoutMs?: number;
+  }
+): Promise<{ text: string }> {
+  const firstChunkTimeoutMs = options.firstChunkTimeoutMs ?? 35000;
+  const idleChunkTimeoutMs = options.idleChunkTimeoutMs ?? 30000;
+  const totalTimeoutMs = options.totalTimeoutMs ?? 100000;
+
+  const retryDelaysMs = [0, 800, 1800];
+  let lastError: unknown;
+
+  for (let i = 0; i < retryDelaysMs.length; i += 1) {
+    const delayBeforeMs = retryDelaysMs[i];
+    if (delayBeforeMs > 0) {
+      await sleep(delayBeforeMs);
+    }
+
+    try {
+      const text = await generateTextViaStream(ai, {
+        model: FIXED_TEXT_MODEL,
+        contents: options.contents,
+        systemInstruction: options.systemInstruction,
+        thinkingLevel: options.thinkingLevel,
+        responseMimeType: options.responseMimeType,
+        responseSchema: options.responseSchema,
+        firstChunkTimeoutMs,
+        idleChunkTimeoutMs,
+        totalTimeoutMs,
+      });
+
+      if (!text.trim()) {
+        throw new Error('EMPTY_MODEL_RESPONSE');
+      }
+      return { text };
+    } catch (err: unknown) {
+      lastError = err;
+      const msg = extractErrorMessage(err);
+      const transient = isTransientAiError(err) || msg.includes('EMPTY_MODEL_RESPONSE');
+      if (!transient) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 function formatAiError(err: unknown, fallback: string): ApiHandlerResult {
-  const rawMessage = err instanceof Error ? err.message : String(err || fallback);
+  const rawMessage = extractErrorMessage(err) || fallback;
+  const upper = rawMessage.toUpperCase();
+
   if (rawMessage.includes('GEMINI_API_KEY')) {
     return { status: 500, body: { error: rawMessage } };
   }
-  if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
+  if (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('"CODE":403')
+  ) {
     return {
       status: 403,
       body: {
-        error: 'کلید API جمنای معتبر نیست یا دسترسی لازم را ندارد. لطفاً تنظیمات کلید API سرور را بررسی کنید.',
+        error:
+          'کلید API جمنای معتبر نیست یا دسترسی لازم را ندارد. لطفاً کلید API را در بخش Settings > Secrets بررسی کنید.',
       },
     };
   }
-  if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
+  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('429')) {
     return {
       status: 429,
       body: {
         error: 'سهمیه درخواست سرویس هوش مصنوعی موقتاً تکمیل شده است. لطفاً کمی بعد دوباره تلاش کنید.',
       },
+    };
+  }
+  if (
+    upper.includes('503') ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('HIGH DEMAND') ||
+    upper.includes('OVERLOADED') ||
+    upper.includes('AI_REQUEST_TIMEOUT') ||
+    upper.includes('DEADLINE_EXCEEDED')
+  ) {
+    return {
+      status: 503,
+      body: {
+        error:
+          'سرویس هوش مصنوعی در حال حاضر با ترافیک بالا یا تاخیر مواجه است. لطفاً چند لحظه دیگر دوباره تلاش کنید.',
+      },
+    };
+  }
+  if (upper.includes('NOT_FOUND') || upper.includes('"CODE":404')) {
+    return {
+      status: 502,
+      body: {
+        error: 'مدل هوش مصنوعی درخواست‌شده در دسترس نیست. لطفاً دوباره تلاش کنید.',
+      },
+    };
+  }
+  if (rawMessage.trim().startsWith('{') && rawMessage.trim().endsWith('}')) {
+    return {
+      status: 502,
+      body: { error: `${fallback}. لطفاً چند لحظه دیگر دوباره تلاش کنید.` },
     };
   }
   return {
@@ -157,94 +365,94 @@ export async function parseMinutesWithAi(
         : ''
     }${organizationHint ? `\nنام سازمان کاربر: ${organizationHint}` : ''}`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithFallback(ai, {
       contents: `متن صورت‌جلسه جهت تبدیل به ساختار استاندارد (بدون خلاصه‌سازی شرح و گزارش‌ها، با تفکیک مصوبات از پیگیری اقدامات و تبدیل تمامی اعداد به فارسی):\n\n${rawText}`,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING, description: 'عنوان رسمی جلسه' },
-            documentNumber: { type: Type.STRING, description: 'شماره صورت‌جلسه در صورت وجود' },
-            date: { type: Type.STRING, description: 'تاریخ برگزاری جلسه با اعداد فارسی' },
-            startTime: { type: Type.STRING, description: 'ساعت شروع با اعداد فارسی' },
-            endTime: { type: Type.STRING, description: 'ساعت پایان با اعداد فارسی' },
-            location: { type: Type.STRING, description: 'مکان برگزاری یا لینک جلسه' },
-            attachment: { type: Type.STRING, description: 'توضیح پیوست در صورت وجود' },
-            chairperson: { type: Type.STRING, description: 'نام و سمت رئیس یا مدیر جلسه' },
-            secretary: { type: Type.STRING, description: 'نام دبیر جلسه' },
-            attendees: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  role: { type: Type.STRING },
-                  present: { type: Type.BOOLEAN },
-                },
-                required: ['name', 'role', 'present'],
+      systemInstruction,
+      thinkingLevel: ThinkingLevel.MINIMAL,
+      responseMimeType: 'application/json',
+      firstChunkTimeoutMs: 35000,
+      idleChunkTimeoutMs: 30000,
+      totalTimeoutMs: 100000,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING, description: 'عنوان رسمی جلسه' },
+          documentNumber: { type: Type.STRING, description: 'شماره صورت‌جلسه در صورت وجود' },
+          date: { type: Type.STRING, description: 'تاریخ برگزاری جلسه با اعداد فارسی' },
+          startTime: { type: Type.STRING, description: 'ساعت شروع با اعداد فارسی' },
+          endTime: { type: Type.STRING, description: 'ساعت پایان با اعداد فارسی' },
+          location: { type: Type.STRING, description: 'مکان برگزاری یا لینک جلسه' },
+          attachment: { type: Type.STRING, description: 'توضیح پیوست در صورت وجود' },
+          chairperson: { type: Type.STRING, description: 'نام و سمت رئیس یا مدیر جلسه' },
+          secretary: { type: Type.STRING, description: 'نام دبیر جلسه' },
+          attendees: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                role: { type: Type.STRING },
+                present: { type: Type.BOOLEAN },
               },
-            },
-            agendaItems: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            summary: {
-              type: Type.STRING,
-              description:
-                'متن کامل شرح مذاکرات و گزارش‌ها بدون هیچ‌گونه خلاصه‌سازی. در صورت بولت‌دار یا مرتب بودن متن ورودی، عین همان متن و بولت‌ها بدون تغییر حفظ شود.',
-            },
-            resolutions: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'بندهای مجزای مصوبات جلسه جدا از شرح گزارش و جدا از جدول پیگیری اقدامات',
-            },
-            decisions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING, description: 'شرح اقدام اجرایی جهت پیگیری' },
-                  owner: { type: Type.STRING, description: 'مسئول پیگیری' },
-                  deadline: { type: Type.STRING, description: 'مهلت یا زمان انجام با اعداد فارسی' },
-                  status: {
-                    type: Type.STRING,
-                    description: 'یکی از: مصوب، در حال پیگیری، نیاز به بررسی',
-                  },
-                },
-                required: ['title', 'owner', 'deadline', 'status'],
-              },
-            },
-            nextMeeting: {
-              type: Type.STRING,
-              description: 'اطلاعات جلسه آتی یا توضیحات تکمیلی در صورت وجود',
-            },
-            signatories: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  role: { type: Type.STRING },
-                },
-                required: ['name', 'role'],
-              },
+              required: ['name', 'role', 'present'],
             },
           },
-          required: [
-            'title',
-            'date',
-            'attendees',
-            'agendaItems',
-            'summary',
-            'resolutions',
-            'decisions',
-            'signatories',
-          ],
+          agendaItems: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          summary: {
+            type: Type.STRING,
+            description:
+              'متن کامل شرح مذاکرات و گزارش‌ها بدون هیچ‌گونه خلاصه‌سازی. در صورت بولت‌دار یا مرتب بودن متن ورودی، عین همان متن و بولت‌ها بدون تغییر حفظ شود.',
+          },
+          resolutions: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'بندهای مجزای مصوبات جلسه جدا از شرح گزارش و جدا از جدول پیگیری اقدامات',
+          },
+          decisions: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING, description: 'شرح اقدام اجرایی جهت پیگیری' },
+                owner: { type: Type.STRING, description: 'مسئول پیگیری' },
+                deadline: { type: Type.STRING, description: 'مهلت یا زمان انجام با اعداد فارسی' },
+                status: {
+                  type: Type.STRING,
+                  description: 'یکی از: مصوب، در حال پیگیری، نیاز به بررسی',
+                },
+              },
+              required: ['title', 'owner', 'deadline', 'status'],
+            },
+          },
+          nextMeeting: {
+            type: Type.STRING,
+            description: 'اطلاعات جلسه آتی یا توضیحات تکمیلی در صورت وجود',
+          },
+          signatories: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                role: { type: Type.STRING },
+              },
+              required: ['name', 'role'],
+            },
+          },
         },
+        required: [
+          'title',
+          'date',
+          'attendees',
+          'agendaItems',
+          'summary',
+          'resolutions',
+          'decisions',
+          'signatories',
+        ],
       },
     });
 
@@ -281,11 +489,9 @@ export async function parseActionsWithAi(
 
     const ai = createAiClient(apiKey);
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithFallback(ai, {
       contents: `متن خام پیگیری اقدامات جهت استخراج و تفکیک به موارد مجزا:\n\n${rawText}`,
-      config: {
-        systemInstruction: `شما متخصص ساختاردهی اقدامات اجرایی صورت‌جلسات فارسی هستید.
+      systemInstruction: `شما متخصص ساختاردهی اقدامات اجرایی صورت‌جلسات فارسی هستید.
 متن ورودی شامل یک یا چند اقدام/وظیفه اجرایی است که ممکن است به‌صورت محاوره‌ای، پاراگراف یا بولت‌دار نوشته شده باشد.
 وظیفه شما تفکیک دقیق هر اقدام به یک آیتم مجزا با فیلدهای:
 - title: شرح شفاف و کامل اقدام اجرایی (بدون حذف جزئیات و با اعداد فارسی ۰ تا ۹)
@@ -293,23 +499,25 @@ export async function parseActionsWithAi(
 - deadline: مهلت یا تاریخ انجام با اعداد فارسی ۰ تا ۹ (اگر در متن ذکر نشده "" بگذارید)
 - status: فقط یکی از مقادیر "مصوب"، "در حال پیگیری" یا "نیاز به بررسی" (پیش‌فرض: "مصوب")
 تمامی اعداد در خروجی باید حتماً به فارسی (۰ تا ۹) تبدیل شوند.`,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING, description: 'شرح اقدام اجرایی' },
-              owner: { type: Type.STRING, description: 'مسئول پیگیری' },
-              deadline: { type: Type.STRING, description: 'مهلت انجام با اعداد فارسی' },
-              status: {
-                type: Type.STRING,
-                description: 'یکی از: مصوب، در حال پیگیری، نیاز به بررسی',
-              },
+      thinkingLevel: ThinkingLevel.MINIMAL,
+      responseMimeType: 'application/json',
+      firstChunkTimeoutMs: 30000,
+      idleChunkTimeoutMs: 25000,
+      totalTimeoutMs: 75000,
+      responseSchema: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING, description: 'شرح اقدام اجرایی' },
+            owner: { type: Type.STRING, description: 'مسئول پیگیری' },
+            deadline: { type: Type.STRING, description: 'مهلت انجام با اعداد فارسی' },
+            status: {
+              type: Type.STRING,
+              description: 'یکی از: مصوب، در حال پیگیری، نیاز به بررسی',
             },
-            required: ['title', 'owner', 'deadline', 'status'],
           },
+          required: ['title', 'owner', 'deadline', 'status'],
         },
       },
     });
@@ -505,47 +713,47 @@ export async function analyzeMinutesWithAi(
 
     const ai = createAiClient(apiKey);
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithFallback(ai, {
       contents: `${historyText}منابع انتخاب‌شده (${toPersianDigitsServer(String(cleanSources.length))} صورت‌جلسه):\n\n${formattedSourcesText}\n\n==============================\nپرسش کاربر:\n${question}`,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            answer: {
-              type: Type.STRING,
-              description:
-                'پاسخ دقیق، مستند و ساختاری به زبان فارسی با اعداد فارسی ۰ تا ۹، همراه با استناد شفاف به عنوان و تاریخ صورت‌جلسات',
-            },
-            foundInSources: {
-              type: Type.BOOLEAN,
-              description: 'آیا پاسخ به طور مستقیم از متن صورت‌جلسات انتخاب‌شده به دست آمده است؟',
-            },
-            citations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  minutesId: {
-                    type: Type.STRING,
-                    description: 'شناسه دقیق minutesId منبع مطابق متن ورودی',
-                  },
-                  title: { type: Type.STRING, description: 'عنوان صورت‌جلسه استنادشده' },
-                  date: { type: Type.STRING, description: 'تاریخ صورت‌جلسه با اعداد فارسی' },
-                  excerpt: {
-                    type: Type.STRING,
-                    description: 'جمله یا خلاصه دقیق مستند از همان صورت‌جلسه با اعداد فارسی',
-                  },
+      systemInstruction,
+      thinkingLevel: ThinkingLevel.LOW,
+      responseMimeType: 'application/json',
+      firstChunkTimeoutMs: 40000,
+      idleChunkTimeoutMs: 30000,
+      totalTimeoutMs: 110000,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          answer: {
+            type: Type.STRING,
+            description:
+              'پاسخ دقیق، مستند و ساختاری به زبان فارسی با اعداد فارسی ۰ تا ۹، همراه با استناد شفاف به عنوان و تاریخ صورت‌جلسات',
+          },
+          foundInSources: {
+            type: Type.BOOLEAN,
+            description: 'آیا پاسخ به طور مستقیم از متن صورت‌جلسات انتخاب‌شده به دست آمده است؟',
+          },
+          citations: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                minutesId: {
+                  type: Type.STRING,
+                  description: 'شناسه دقیق minutesId منبع مطابق متن ورودی',
                 },
-                required: ['minutesId', 'title', 'date', 'excerpt'],
+                title: { type: Type.STRING, description: 'عنوان صورت‌جلسه استنادشده' },
+                date: { type: Type.STRING, description: 'تاریخ صورت‌جلسه با اعداد فارسی' },
+                excerpt: {
+                  type: Type.STRING,
+                  description: 'جمله یا خلاصه دقیق مستند از همان صورت‌جلسه با اعداد فارسی',
+                },
               },
+              required: ['minutesId', 'title', 'date', 'excerpt'],
             },
           },
-          required: ['answer', 'foundInSources', 'citations'],
         },
+        required: ['answer', 'foundInSources', 'citations'],
       },
     });
 
