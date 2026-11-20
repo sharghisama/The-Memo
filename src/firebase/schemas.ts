@@ -323,9 +323,7 @@ export function sanitizeGroupPayload(input: {
     BLUEPRINT_LIMITS.GROUP_MEMBERS_MAX
   );
 
-  const rawDefaultChair = normalizeEmail(input.defaultChairpersonEmail || '');
-  const defaultChairpersonEmail =
-    rawDefaultChair && memberEmails.includes(rawDefaultChair) ? rawDefaultChair : '';
+  const defaultChairpersonEmail = '';
 
   const rawTemplateId = clampPlainStr(
     (input.defaultTemplateId || DEFAULT_GROUP_TEMPLATE_ID).trim(),
@@ -407,9 +405,6 @@ export function validateSharedMinutesPayload(payload: {
   }
   if (!payload.participantEmails.includes(payload.creatorEmail)) {
     return 'ایمیل ایجادکننده باید در فهرست اعضای جلسه قرار داشته باشد.';
-  }
-  if (payload.chairpersonEmail && !payload.participantEmails.includes(payload.chairpersonEmail)) {
-    return 'ایمیل رئیس جلسه باید در فهرست اعضای جلسه قرار داشته باشد.';
   }
   if (
     payload.participants.length < 1 ||

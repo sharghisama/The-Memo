@@ -146,7 +146,7 @@
     },
     "MeetingGroup": {
       "title": "MeetingGroup",
-      "description": "A team or committee group with email-invited members and an optional default chairperson.",
+      "description": "A team or committee group with email-invited members managed solely by the group creator.",
       "type": "object",
       "properties": {
         "id": {
@@ -233,7 +233,7 @@
     },
     "SharedMinutes": {
       "title": "SharedMinutes",
-      "description": "Collaborative meeting minutes shared with group or email-invited participants, with secretary/chairperson edit permissions and chairperson-only closing lock.",
+      "description": "Collaborative meeting minutes shared with group or email-invited participants, with secretary-only (creator) edit and closing permissions.",
       "type": "object",
       "properties": {
         "id": {
@@ -293,7 +293,7 @@
         "chairpersonEmail": {
           "type": "string",
           "maxLength": 254,
-          "description": "Optional lowercase chairperson email; empty string until assigned."
+          "description": "Legacy optional string field kept empty for backward compatibility; carries no special permissions."
         },
         "chairpersonName": {
           "type": "string",

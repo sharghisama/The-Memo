@@ -298,23 +298,10 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action 2: Group chairperson adds or removes members
-          (
-            prev.defaultChairpersonEmail != ''
-            && email == prev.defaultChairpersonEmail
-            && email in data.memberEmails
-            && data.diff(prev).affectedKeys().hasOnly([
-              'memberEmails',
-              'members',
-              'updatedAt'
-            ])
-          )
-          ||
-          // Action 3: Invited member leaves the group themselves (self-removal only)
+          // Action 2: Any non-owner invited member leaves the group themselves (self-removal only)
           (
             email in prev.memberEmails
             && email != prev.ownerEmail
-            && email != prev.defaultChairpersonEmail
             && !(email in data.memberEmails)
             && data.memberEmails.size() == prev.memberEmails.size() - 1
             && prev.memberEmails.hasAll(data.memberEmails)
@@ -409,7 +396,6 @@ service cloud.firestore {
 
     function canReadSharedMinutes(data, uid, email) {
       return data.creatorUid == uid
-        || data.chairpersonEmail == email
         || email in data.participantEmails;
     }
 
@@ -418,31 +404,30 @@ service cloud.firestore {
         && data.creatorUid == uid
         && data.creatorEmail == email
         && email in data.participantEmails
-        && (data.chairpersonEmail == '' || data.chairpersonEmail in data.participantEmails)
         && data.status == 'open'
         && data.createdAt == request.time
         && data.updatedAt == request.time;
     }
 
-    function isGroupOwnerOrChair(groupData, uid, email) {
-      return groupData.ownerId == uid
-        || (
-          groupData.defaultChairpersonEmail != ''
-          && groupData.defaultChairpersonEmail == email
-        );
+    function isGroupOwner(groupData, uid) {
+      return groupData.ownerId == uid;
     }
 
     function canUpdateSharedMinutes(data, prev, minutesId, uid, email) {
       return prev.status == 'open'
         && isValidSharedMinutes(data, minutesId)
+        && data.id == prev.id
+        && data.creatorUid == prev.creatorUid
+        && data.creatorEmail == prev.creatorEmail
+        && data.createdAt == prev.createdAt
+        && data.createdAtLabel == prev.createdAtLabel
         && data.updatedAt == request.time
         && (
-          // Action 1: Edit open minutes by creator (secretary) or assigned chairperson
+          // Action 1: Edit open minutes (ONLY creator / secretary)
           (
-            (uid == prev.creatorUid || (prev.chairpersonEmail != '' && email == prev.chairpersonEmail))
+            uid == prev.creatorUid
             && data.status == 'open'
             && data.creatorEmail in data.participantEmails
-            && (data.chairpersonEmail == '' || data.chairpersonEmail in data.participantEmails)
             && data.diff(prev).affectedKeys().hasOnly([
               'fileName',
               'title',
@@ -461,10 +446,9 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action 2: Finalize and close minutes (ONLY assigned chairperson)
+          // Action 2: Finalize and close minutes (ONLY creator / secretary)
           (
-            prev.chairpersonEmail != ''
-            && email == prev.chairpersonEmail
+            uid == prev.creatorUid
             && data.status == 'closed'
             && data.closedAt == request.time
             && data.closedByUid == uid
@@ -480,14 +464,13 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action 3: Sync updated group members into open minutes belonging to that group (owner or group chair)
+          // Action 3: Sync updated group members into open minutes belonging to that group (ONLY group owner)
           (
             prev.groupId != ''
             && data.status == 'open'
             && data.creatorEmail in data.participantEmails
-            && (data.chairpersonEmail == '' || data.chairpersonEmail in data.participantEmails)
             && exists(/databases/$(database)/documents/groups/$(prev.groupId))
-            && isGroupOwnerOrChair(get(/databases/$(database)/documents/groups/$(prev.groupId)).data, uid, email)
+            && isGroupOwner(get(/databases/$(database)/documents/groups/$(prev.groupId)).data, uid)
             && data.diff(prev).affectedKeys().hasOnly([
               'participantEmails',
               'participants',
@@ -501,7 +484,6 @@ service cloud.firestore {
             && data.status == 'open'
             && email in prev.participantEmails
             && email != prev.creatorEmail
-            && email != prev.chairpersonEmail
             && !(email in data.participantEmails)
             && data.participantEmails.size() == prev.participantEmails.size() - 1
             && prev.participantEmails.hasAll(data.participantEmails)
@@ -645,15 +627,13 @@ service cloud.firestore {
         && data.participantEmails == parentData.participantEmails
         && (
           uid == parentData.creatorUid
-          || email == parentData.chairpersonEmail
           || (
             data.actionType == 'members_synced'
             && parentData.groupId != ''
             && exists(/databases/$(database)/documents/groups/$(parentData.groupId))
-            && isGroupOwnerOrChair(
+            && isGroupOwner(
               get(/databases/$(database)/documents/groups/$(parentData.groupId)).data,
-              uid,
-              email
+              uid
             )
           )
         );
@@ -704,7 +684,7 @@ service cloud.firestore {
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(templateId);
     }
 
-    // Collaborative Groups (Email-invited membership)
+    // Collaborative Groups (Email-invited membership, owner-only management)
     match /groups/{groupId} {
       allow get: if isVerifiedUserWithEmail()
         && isValidId(groupId)
@@ -722,7 +702,7 @@ service cloud.firestore {
         && existing().ownerId == request.auth.uid;
     }
 
-    // Shared Collaborative Meeting Minutes (Open / Closed + Chairperson Lock)
+    // Shared Collaborative Meeting Minutes (Open / Closed + Secretary-Only Control)
     match /minutes/{minutesId} {
       allow get: if isVerifiedUserWithEmail()
         && isValidId(minutesId)
@@ -798,7 +778,6 @@ service cloud.firestore {
           && (
             approverUid == request.auth.uid
             || get(/databases/$(database)/documents/minutes/$(minutesId)).data.creatorUid == request.auth.uid
-            || get(/databases/$(database)/documents/minutes/$(minutesId)).data.chairpersonEmail == userEmail()
           )
           && get(/databases/$(database)/documents/minutes/$(minutesId)).data.status == 'open';
       }

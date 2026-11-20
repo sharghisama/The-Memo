@@ -109,7 +109,6 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
   const [groupName, setGroupName] = useState('');
   const [groupDesc, setGroupDesc] = useState('');
   const [members, setMembers] = useState<GroupMember[]>([]);
-  const [defaultChairEmail, setDefaultChairEmail] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(DEFAULT_GROUP_TEMPLATE_ID);
   const [preservedGroupTemplate, setPreservedGroupTemplate] = useState<{
     id: string;
@@ -247,7 +246,6 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     setGroupName('');
     setGroupDesc('');
     setMembers([]);
-    setDefaultChairEmail('');
     setSelectedTemplateId(DEFAULT_GROUP_TEMPLATE_ID);
     setPreservedGroupTemplate(null);
     setInviteEmail('');
@@ -261,7 +259,6 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     setGroupName('');
     setGroupDesc('');
     setMembers([]);
-    setDefaultChairEmail('');
     setSelectedTemplateId(DEFAULT_GROUP_TEMPLATE_ID);
     setPreservedGroupTemplate(null);
     setInviteEmail('');
@@ -280,7 +277,6 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     setGroupName(toPersianDigits(group.name));
     setGroupDesc(toPersianDigits(group.description));
     setMembers(group.members.filter((m) => normalizeEmail(m.email) !== ownerMember.email));
-    setDefaultChairEmail(group.defaultChairpersonEmail || '');
     const currentTplId = group.defaultTemplateId || DEFAULT_GROUP_TEMPLATE_ID;
     setSelectedTemplateId(currentTplId);
     const isKnownOption =
@@ -327,9 +323,6 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     const normalized = normalizeEmail(emailToRemove);
     if (normalized === ownerMember.email) return;
     setMembers((prev) => prev.filter((m) => normalizeEmail(m.email) !== normalized));
-    if (defaultChairEmail === normalized) {
-      setDefaultChairEmail('');
-    }
   };
 
   const handleSubmitGroup = async (e: React.FormEvent) => {
@@ -350,7 +343,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
         await onUpdateGroup(editingGroupId, {
           name: groupName.trim(),
           description: groupDesc.trim(),
-          defaultChairpersonEmail: defaultChairEmail,
+          defaultChairpersonEmail: '',
           defaultTemplateId: resolvedTemplate.defaultTemplateId,
           defaultTemplateName: resolvedTemplate.defaultTemplateName,
           defaultTemplateConfig: resolvedTemplate.defaultTemplateConfig,
@@ -363,7 +356,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
         const newId = await onCreateGroup({
           name: groupName.trim(),
           description: groupDesc.trim(),
-          defaultChairpersonEmail: defaultChairEmail,
+          defaultChairpersonEmail: '',
           defaultTemplateId: resolvedTemplate.defaultTemplateId,
           defaultTemplateName: resolvedTemplate.defaultTemplateName,
           defaultTemplateConfig: resolvedTemplate.defaultTemplateConfig,
@@ -409,7 +402,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
           <div className="space-y-1.5">
             <h2 className="text-base font-bold text-slate-900">مدیریت گروه‌ها</h2>
             <p className="text-xs text-slate-600 leading-relaxed">
-              با ورود از طریق حساب گوگل می‌توانید گروه‌های کاری بسازید، اعضا را با ایمیل دعوت کنید، رئیس گروه را تعیین کنید و صورت‌جلسات مشترک گروه را مدیریت نمایید.
+              با ورود از طریق حساب گوگل می‌توانید گروه‌های کاری بسازید، اعضا را با ایمیل دعوت کنید و صورت‌جلسات مشترک گروه را مدیریت نمایید.
             </p>
           </div>
           <button
@@ -433,12 +426,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
   }
 
   const selectedIsOwner = Boolean(selectedGroup && selectedGroup.ownerId === currentUserUid);
-  const selectedIsChair = Boolean(
-    selectedGroup &&
-      selectedGroup.defaultChairpersonEmail &&
-      selectedGroup.defaultChairpersonEmail === normalizedMyEmail
-  );
-  const canLeaveSelectedGroup = Boolean(selectedGroup && !selectedIsOwner && !selectedIsChair);
+  const canLeaveSelectedGroup = Boolean(selectedGroup && !selectedIsOwner);
 
   const shouldShowFormInTopPanel = showCreateForm || Boolean(editingGroupId && isDesktopLayout);
 
@@ -449,7 +437,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
     >
       <div className="flex items-center justify-between">
         <h3 className="text-xs font-bold text-slate-900">
-          {editingGroupId ? 'ویرایش گروه و تعیین رئیس' : 'ایجاد گروه جدید'}
+          {editingGroupId ? 'ویرایش گروه و اعضا' : 'ایجاد گروه جدید'}
         </h3>
         <button
           type="button"
@@ -557,25 +545,6 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
             );
           })}
         </div>
-      </div>
-
-      <div>
-        <label className="block text-[11px] font-medium text-slate-700 mb-1">
-          رئیس گروه (دسترسی مدیریت اعضا و بستن صورت‌جلسات)
-        </label>
-        <select
-          value={defaultChairEmail}
-          onChange={(e) => setDefaultChairEmail(e.target.value)}
-          className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
-        >
-          <option value="">انتخاب در زمان ایجاد هر صورت‌جلسه</option>
-          {effectiveMembers.map((m) => (
-            <option key={m.email} value={m.email}>
-              {m.name ? `${m.name} (${m.email})` : m.email}
-              {m.email === ownerMember.email ? ' — خودم' : ''}
-            </option>
-          ))}
-        </select>
       </div>
 
       <div>
@@ -705,10 +674,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
               {groups.map((group) => {
                 const isSelected = selectedGroup?.id === group.id;
                 const isOwner = group.ownerId === currentUserUid;
-                const isChair =
-                  Boolean(group.defaultChairpersonEmail) &&
-                  group.defaultChairpersonEmail === normalizedMyEmail;
-                const roleLabel = isOwner ? 'سازنده گروه' : isChair ? 'رئیس گروه' : 'عضو دعوت‌شده';
+                const roleLabel = isOwner ? 'سازنده گروه' : 'عضو دعوت‌شده';
                 const groupMinutesCount = sharedFiles.filter((f) => f.groupId === group.id).length;
 
                 return (
@@ -728,11 +694,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
                       </span>
                       <span
                         className={`text-[11px] font-semibold shrink-0 ${
-                          isOwner
-                            ? 'text-blue-700'
-                            : isChair
-                              ? 'text-amber-700'
-                              : 'text-slate-500'
+                          isOwner ? 'text-blue-700' : 'text-slate-500'
                         }`}
                       >
                         {roleLabel}
@@ -778,7 +740,7 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
                       {toPersianDigits(selectedGroup.name)}
                     </h1>
                     <span className="text-xs font-semibold text-slate-500">
-                      · {selectedIsOwner ? 'نقش شما: سازنده' : selectedIsChair ? 'نقش شما: رئیس گروه' : 'نقش شما: عضو دعوت‌شده'}
+                      · {selectedIsOwner ? 'نقش شما: سازنده' : 'نقش شما: عضو دعوت‌شده'}
                     </span>
                   </div>
                   {selectedGroup.description && (
@@ -789,16 +751,6 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
                   <div className="text-xs text-slate-500 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span>
                       سازنده: {toPersianDigits(selectedGroup.ownerName || selectedGroup.ownerEmail)}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {selectedGroup.defaultChairpersonEmail
-                        ? `رئیس گروه: ${toPersianDigits(
-                            selectedGroup.members.find(
-                              (m) => normalizeEmail(m.email) === selectedGroup.defaultChairpersonEmail
-                            )?.name || selectedGroup.defaultChairpersonEmail
-                          )}`
-                        : 'رئیس پیش‌فرض تعیین نشده'}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>
@@ -1011,10 +963,10 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
                           </div>
                           <div className="text-[11px] text-slate-500 tabular-nums flex flex-wrap items-center gap-x-2">
                             {file.meetingDate && <span>تاریخ: {toPersianDigits(file.meetingDate)}</span>}
-                            {file.chairpersonName && (
+                            {file.creatorName && (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span>رئیس جلسه: {toPersianDigits(file.chairpersonName)}</span>
+                                <span>دبیر جلسه: {toPersianDigits(file.creatorName)}</span>
                               </>
                             )}
                           </div>

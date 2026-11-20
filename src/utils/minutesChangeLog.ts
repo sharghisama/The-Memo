@@ -87,28 +87,12 @@ export function buildMinutesChangeDescriptions(
     );
   }
 
-  // 2. Group & Chairperson assignment
+  // 2. Group assignment
   if ((prev.groupId || '') !== (next.groupId || '')) {
     if (next.groupName) {
       push(`تغییر گروه جلسه به «${shortQuote(next.groupName)}»`);
     } else {
       push('حذف اتصال صورت‌جلسه به گروه');
-    }
-  }
-
-  const prevChairEmail = normalizeEmail(prev.chairpersonEmail);
-  const nextChairEmail = normalizeEmail(next.chairpersonEmail);
-  if (prevChairEmail !== nextChairEmail) {
-    if (!prevChairEmail && nextChairEmail) {
-      push(`تعیین «${shortQuote(next.chairpersonName || nextChairEmail)}» به‌عنوان رئیس جلسه`);
-    } else if (prevChairEmail && !nextChairEmail) {
-      push(`حذف انتخاب رئیس جلسه («${shortQuote(prev.chairpersonName || prevChairEmail)}»)`);
-    } else {
-      push(
-        `تغییر رئیس جلسه از «${shortQuote(prev.chairpersonName || prevChairEmail)}» به «${shortQuote(
-          next.chairpersonName || nextChairEmail
-        )}»`
-      );
     }
   }
 

@@ -1430,7 +1430,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
                   ? `در منابع انتخابی: ${toPersianDigits(dashboardStats.selectedClosedCount)}`
                   : dashboardStats.totalMinutes > 0
                     ? `${toPersianDigits(dashboardStats.closedPct)}٪ نهایی‌شده · فیلتر با کلیک`
-                    : 'تایید و بسته توسط رئیس'}
+                    : 'تایید و بسته توسط دبیر'}
               </div>
             </button>
 

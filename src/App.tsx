@@ -306,13 +306,7 @@ export default function App() {
   const activeIsCreator = Boolean(
     !activeFile || activeFile.source === 'personal' || activeFile.creatorUid === user?.uid
   );
-  const activeIsChairperson = Boolean(
-    activeFile &&
-      userEmail &&
-      activeFile.chairpersonEmail &&
-      activeFile.chairpersonEmail === userEmail
-  );
-  const activeCanEdit = !activeIsClosed && (!activeFile || activeIsCreator || activeIsChairperson);
+  const activeCanEdit = !activeIsClosed && (!activeFile || activeIsCreator);
 
   useEffect(() => {
     try {
@@ -486,7 +480,7 @@ export default function App() {
     if (!forceNew && activeFile && !activeCanEdit) {
       const errMsg = activeIsClosed
         ? 'این صورت‌جلسه بسته شده و قابل ذخیره تغییرات نیست.'
-        : 'فقط دبیر یا رئیس جلسه مجاز به ذخیره تغییرات هستند.';
+        : 'فقط دبیر (ایجادکننده صورت‌جلسه) مجاز به ذخیره تغییرات است.';
       setBannerError(errMsg);
       if (rethrow) throw new Error(errMsg);
       return;
@@ -544,7 +538,7 @@ export default function App() {
           fileName: resolvedFileName,
           meetingDate: minutesData.date,
           groupName: draftCollab.groupName,
-          chairpersonName: draftCollab.chairpersonName || minutesData.chairperson,
+          chairpersonName: minutesData.chairperson,
           creatorName: toPersianDigits(user.displayName || userEmail || 'دبیر جلسه'),
           agendaItems: minutesData.agendaItems || [],
           summary: minutesData.summary || '',
@@ -790,9 +784,7 @@ export default function App() {
 
     const canEditTarget =
       file.status !== 'closed' &&
-      (file.source === 'personal' ||
-        file.creatorUid === user?.uid ||
-        (Boolean(userEmail) && file.chairpersonEmail === userEmail));
+      (file.source === 'personal' || file.creatorUid === user?.uid);
 
     if (authReady && !isSigningIn && user && user.emailVerified && canEditTarget) {
       try {
@@ -828,9 +820,7 @@ export default function App() {
 
     const canEditTarget =
       file.status !== 'closed' &&
-      (file.source === 'personal' ||
-        file.creatorUid === user?.uid ||
-        (Boolean(userEmail) && file.chairpersonEmail === userEmail));
+      (file.source === 'personal' || file.creatorUid === user?.uid);
 
     if (authReady && !isSigningIn && user && user.emailVerified && canEditTarget) {
       try {
@@ -869,23 +859,14 @@ export default function App() {
 
   const handleStartMinutesForGroup = (group: MeetingGroup) => {
     const myName = toPersianDigits(user?.displayName || userEmail || 'دبیر جلسه');
-    const chairEmail = normalizeEmail(group.defaultChairpersonEmail || '');
-    const chairMember = chairEmail
-      ? group.members.find((m) => normalizeEmail(m.email) === chairEmail)
-      : undefined;
-    const chairName = chairEmail
-      ? toPersianDigits(
-          chairMember?.name || (chairEmail === userEmail ? myName : chairEmail)
-        )
-      : '';
     const todayPersian = toPersianDigits(new Intl.DateTimeFormat('fa-IR').format(new Date()));
 
     setActiveFileId(null);
     setDraftCollab({
       groupId: group.id,
       groupName: group.name,
-      chairpersonEmail: chairEmail,
-      chairpersonName: chairName,
+      chairpersonEmail: '',
+      chairpersonName: '',
       participants: group.members.map((m) => ({
         email: normalizeEmail(m.email),
         name: toPersianDigits(m.name || ''),
@@ -904,7 +885,7 @@ export default function App() {
         attendees: group.members.map((m, idx) => ({
           id: `att-${Date.now()}-${idx}`,
           name: toPersianDigits(m.name || m.email),
-          role: chairEmail && normalizeEmail(m.email) === chairEmail ? 'رئیس جلسه' : 'عضو گروه',
+          role: normalizeEmail(m.email) === userEmail ? 'دبیر جلسه' : 'عضو گروه',
           email: normalizeEmail(m.email),
           status: 'present' as const,
           present: true,
@@ -912,12 +893,7 @@ export default function App() {
         signatories: group.members.map((m, idx) => ({
           id: `sig-${Date.now()}-${idx}`,
           name: toPersianDigits(m.name || m.email),
-          role:
-            chairEmail && normalizeEmail(m.email) === chairEmail
-              ? 'رئیس جلسه'
-              : normalizeEmail(m.email) === userEmail
-                ? 'دبیر جلسه'
-                : 'عضو',
+          role: normalizeEmail(m.email) === userEmail ? 'دبیر جلسه' : 'عضو',
           email: normalizeEmail(m.email),
         })),
       })
@@ -963,9 +939,9 @@ export default function App() {
           status: activeFile.status,
           currentUserUid: user.uid,
           currentUserEmail: userEmail,
-          isChairperson: activeIsChairperson,
-          chairpersonEmail: activeFile.chairpersonEmail,
-          chairpersonName: activeFile.chairpersonName,
+          isSecretary: activeIsCreator,
+          creatorEmail: activeFile.creatorEmail,
+          creatorName: activeFile.creatorName,
           createdAtLabel: activeFile.createdAtLabel,
           closedAtLabel: activeFile.closedAtLabel,
           closedByName: activeFile.closedByName,
@@ -1014,7 +990,9 @@ export default function App() {
                 meetingDate: activeFile.minutesData.date || activeFile.meetingDate,
                 closedAtLabel: closedAtDisplay,
                 groupName: activeFile.groupName,
-                chairpersonName: activeFile.chairpersonName || activeFile.minutesData.chairperson,
+                closedByName: toPersianDigits(
+                  user.displayName || activeFile.creatorName || userEmail || 'دبیر جلسه'
+                ),
                 resolutions: activeFile.minutesData.resolutions || [],
                 decisions: activeFile.minutesData.decisions || [],
               });
@@ -1154,7 +1132,7 @@ export default function App() {
               {activeIsClosed ? (
                 <span className="inline-flex items-center gap-1 text-slate-600 font-semibold whitespace-nowrap">
                   <Lock className="w-3.5 h-3.5" />
-                  بسته (تایید رئیس)
+                  بسته (تایید دبیر)
                 </span>
               ) : activeCanEdit ? (
                 <span className="text-emerald-700 font-semibold whitespace-nowrap">
@@ -1627,6 +1605,7 @@ export default function App() {
                     isAuthenticated={Boolean(user)}
                     currentUserEmail={userEmail}
                     currentUserName={user?.displayName || userEmail || 'خودم'}
+                    creatorEmail={activeFile?.creatorEmail || userEmail}
                     groups={groups}
                     collabSettings={draftCollab}
                     onCollabChange={setDraftCollab}

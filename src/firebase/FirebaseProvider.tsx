@@ -61,7 +61,6 @@ import {
   VALID_COMMENT_SECTIONS,
   computeApprovalQuorum,
   generateFirestoreDocId,
-  isValidEmailFormat,
   isValidFirestoreId,
   normalizeEmail,
   sanitizeCommentText,
@@ -477,8 +476,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             creatorUid: uid,
             creatorEmail: emailLower,
             creatorName: displayName,
-            chairpersonEmail: emailLower,
-            chairpersonName: toPersianDigits(minutesData.chairperson || displayName),
+            chairpersonEmail: '',
+            chairpersonName: toPersianDigits(minutesData.chairperson || ''),
             participantEmails: emailLower ? [emailLower] : [],
             participants: emailLower ? [{ email: emailLower, name: displayName }] : [],
             minutesData,
@@ -1070,73 +1069,39 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     const isOwner = existingGroup.ownerId === user.uid;
-    const isChair =
-      Boolean(existingGroup.defaultChairpersonEmail) &&
-      existingGroup.defaultChairpersonEmail === userEmail;
 
-    if (!isOwner && !isChair) {
-      throw new Error('فقط سازنده یا رئیس گروه مجاز به ویرایش اعضای گروه است.');
+    if (!isOwner) {
+      throw new Error('فقط سازنده گروه مجاز به ویرایش گروه و اعضای آن است.');
     }
 
     const docPath = `groups/${groupId}`;
-    let syncedMemberEmails: string[] = [];
-    let syncedMembersList: GroupMember[] = [];
 
     try {
-      if (isOwner) {
-        const payload = sanitizeGroupPayload({
-          name,
-          description,
-          ownerEmail: existingGroup.ownerEmail || userEmail,
-          ownerName: existingGroup.ownerName || user.displayName || userEmail,
-          defaultChairpersonEmail,
-          defaultTemplateId: defaultTemplateId ?? existingGroup.defaultTemplateId,
-          defaultTemplateName: defaultTemplateName ?? existingGroup.defaultTemplateName,
-          defaultTemplateConfig: defaultTemplateConfig ?? existingGroup.defaultTemplateConfig,
-          members,
-        });
-        syncedMemberEmails = payload.memberEmails;
-        syncedMembersList = payload.members;
+      const payload = sanitizeGroupPayload({
+        name,
+        description,
+        ownerEmail: existingGroup.ownerEmail || userEmail,
+        ownerName: existingGroup.ownerName || user.displayName || userEmail,
+        defaultChairpersonEmail: '',
+        defaultTemplateId: defaultTemplateId ?? existingGroup.defaultTemplateId,
+        defaultTemplateName: defaultTemplateName ?? existingGroup.defaultTemplateName,
+        defaultTemplateConfig: defaultTemplateConfig ?? existingGroup.defaultTemplateConfig,
+        members,
+      });
+      const syncedMemberEmails = payload.memberEmails;
+      const syncedMembersList = payload.members;
 
-        await updateDoc(doc(db, 'groups', groupId), {
-          name: payload.name,
-          description: payload.description,
-          defaultChairpersonEmail: payload.defaultChairpersonEmail,
-          defaultTemplateId: payload.defaultTemplateId,
-          defaultTemplateName: payload.defaultTemplateName,
-          defaultTemplateConfig: payload.defaultTemplateConfig,
-          memberEmails: payload.memberEmails,
-          members: payload.members,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        // Chairperson can ONLY add/remove members while keeping owner & self in the group
-        const chairObj = existingGroup.members.find(
-          (m) => normalizeEmail(m.email) === userEmail
-        );
-        const synced = sanitizeGroupMembersList(
-          members,
-          [
-            {
-              email: existingGroup.ownerEmail,
-              name: existingGroup.ownerName || existingGroup.ownerEmail,
-            },
-            {
-              email: existingGroup.defaultChairpersonEmail,
-              name: chairObj?.name || existingGroup.defaultChairpersonEmail,
-            },
-          ],
-          BLUEPRINT_LIMITS.GROUP_MEMBERS_MAX
-        );
-        syncedMemberEmails = synced.memberEmails;
-        syncedMembersList = synced.members;
-
-        await updateDoc(doc(db, 'groups', groupId), {
-          memberEmails: synced.memberEmails,
-          members: synced.members,
-          updatedAt: serverTimestamp(),
-        });
-      }
+      await updateDoc(doc(db, 'groups', groupId), {
+        name: payload.name,
+        description: payload.description,
+        defaultChairpersonEmail: '',
+        defaultTemplateId: payload.defaultTemplateId,
+        defaultTemplateName: payload.defaultTemplateName,
+        defaultTemplateConfig: payload.defaultTemplateConfig,
+        memberEmails: payload.memberEmails,
+        members: payload.members,
+        updatedAt: serverTimestamp(),
+      });
 
       // Sync updated members into any open minutes belonging to this group
       const openGroupMinutes = sharedFiles.filter(
@@ -1145,10 +1110,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       for (const m of openGroupMinutes) {
         const syncedMinutesMembers = sanitizeGroupMembersList(
           syncedMembersList,
-          [
-            { email: m.creatorEmail, name: m.creatorName },
-            { email: m.chairpersonEmail, name: m.chairpersonName },
-          ],
+          [{ email: m.creatorEmail, name: m.creatorName }],
           BLUEPRINT_LIMITS.PARTICIPANTS_MAX
         );
         if (syncedMinutesMembers.memberEmails.length === 0 && syncedMemberEmails.length === 0) {
@@ -1199,13 +1161,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const rawData = groupSnap.data();
       const rawOwnerEmail = normalizeEmail(rawData.ownerEmail);
-      const rawChairEmail = normalizeEmail(rawData.defaultChairpersonEmail);
 
       if (rawOwnerEmail === userEmail) {
         throw new Error('سازنده گروه نمی‌تواند از گروه خود خارج شود.');
-      }
-      if (rawChairEmail === userEmail) {
-        throw new Error('رئیس گروه پیش از خروج باید توسط سازنده تغییر داده شود.');
       }
 
       const rawMemberEmails = Array.isArray(rawData.memberEmails)
@@ -1224,13 +1182,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         updatedAt: serverTimestamp(),
       });
 
-      // Also remove self from any open minutes of this group where user is neither creator nor chairperson
+      // Also remove self from any open minutes of this group where user is not the secretary (creator)
       const openGroupMinutes = sharedFiles.filter(
         (m) =>
           m.groupId === groupId &&
           m.status === 'open' &&
-          m.creatorEmail !== userEmail &&
-          m.chairpersonEmail !== userEmail
+          m.creatorEmail !== userEmail
       );
       for (const m of openGroupMinutes) {
         try {
@@ -1394,38 +1351,25 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       BLUEPRINT_LIMITS.GROUP_NAME_MAX
     );
 
-    const candidateChairEmail = normalizeEmail(chairpersonEmail || '');
-    if (
-      candidateChairEmail &&
-      (candidateChairEmail.length < 3 || !isValidEmailFormat(candidateChairEmail))
-    ) {
-      throw new Error('ایمیل انتخاب‌شده برای رئیس جلسه معتبر نیست.');
-    }
-    const resolvedChairEmail = candidateChairEmail;
-    const resolvedChairName = resolvedChairEmail
-      ? toPersianDigits(
-          chairpersonName || (resolvedChairEmail === userEmail ? myName : resolvedChairEmail)
-        ).slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX)
-      : '';
+    // Chairperson has no special RBAC role; only the Secretary (creator) has management/edit/close permissions
+    const resolvedChairEmail = '';
+    const resolvedChairName = '';
 
     const creatorEmailForDoc = existingShared ? existingShared.creatorEmail : userEmail;
     const creatorNameForDoc = existingShared ? existingShared.creatorName : myName;
 
     const syncedMembers = sanitizeGroupMembersList(
       participants,
-      [
-        { email: creatorEmailForDoc, name: creatorNameForDoc },
-        ...(resolvedChairEmail ? [{ email: resolvedChairEmail, name: resolvedChairName }] : []),
-      ],
+      [{ email: creatorEmailForDoc, name: creatorNameForDoc }],
       BLUEPRINT_LIMITS.PARTICIPANTS_MAX
     );
 
     if (existingShared) {
       if (existingShared.status === 'closed') {
-        throw new Error('این صورت‌جلسه توسط رئیس جلسه بسته شده و دیگر قابل ویرایش نیست.');
+        throw new Error('این صورت‌جلسه توسط دبیر جلسه بسته شده و دیگر قابل ویرایش نیست.');
       }
-      if (existingShared.creatorUid !== uid && existingShared.chairpersonEmail !== userEmail) {
-        throw new Error('فقط دبیر (ایجادکننده) یا رئیس جلسه مجاز به ویرایش این صورت‌جلسه هستند.');
+      if (existingShared.creatorUid !== uid) {
+        throw new Error('فقط دبیر (ایجادکننده صورت‌جلسه) مجاز به ویرایش این صورت‌جلسه است.');
       }
 
       const fileId = existingShared.id;
@@ -1476,8 +1420,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         existingShared.fileName !== updateFields.fileName ||
         existingShared.title !== updateFields.title ||
         existingShared.groupId !== updateFields.groupId ||
-        normalizeEmail(existingShared.chairpersonEmail) !==
-          normalizeEmail(updateFields.chairpersonEmail) ||
         JSON.stringify(existingEmailsSorted) !== JSON.stringify(nextEmailsSorted) ||
         JSON.stringify(existingMinutesCanonical) !== JSON.stringify(updateFields.minutesData);
 
@@ -1599,8 +1541,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (shared.status === 'closed') {
         throw new Error('صورت‌جلسه بسته شده قابل تغییر نام نیست.');
       }
-      if (shared.creatorUid !== user.uid && shared.chairpersonEmail !== userEmail) {
-        throw new Error('فقط دبیر یا رئیس جلسه مجاز به تغییر نام صورت‌جلسه هستند.');
+      if (shared.creatorUid !== user.uid) {
+        throw new Error('فقط دبیر (ایجادکننده صورت‌جلسه) مجاز به تغییر نام صورت‌جلسه است.');
       }
       const docPath = `minutes/${fileId}`;
       const updatedMinutesData = sanitizeMinutesDataForFirestore({
@@ -1700,8 +1642,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     const localTarget = sharedFiles.find((f) => f.id === minutesId);
     let liveStatus = localTarget?.status;
-    let liveChairEmail = localTarget ? normalizeEmail(localTarget.chairpersonEmail) : '';
-    let liveChairName = localTarget?.chairpersonName || '';
+    let liveCreatorUid = localTarget?.creatorUid || '';
+    let liveCreatorName = localTarget?.creatorName || '';
     let liveParticipants = localTarget?.participants || [];
     let liveParticipantEmails = localTarget?.participantEmails || [];
     let liveAttendees = localTarget?.minutesData?.attendees || [];
@@ -1714,8 +1656,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const d = liveDocSnap.data();
       liveStatus = d.status === 'closed' ? 'closed' : 'open';
-      liveChairEmail = normalizeEmail(d.chairpersonEmail);
-      liveChairName = String(d.chairpersonName || '');
+      liveCreatorUid = String(d.creatorUid || '');
+      liveCreatorName = String(d.creatorName || '');
       liveParticipants = Array.isArray(d.participants)
         ? d.participants.map((p: { email?: string; name?: string }) => ({
             email: normalizeEmail(p?.email),
@@ -1737,13 +1679,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (liveStatus === 'closed') {
       throw new Error('این صورت‌جلسه قبلاً بسته شده است.');
     }
-    if (!liveChairEmail) {
-      throw new Error(
-        'رئیس جلسه هنوز تعیین نشده است؛ ابتدا در تب «اعضای جلسه» رئیس جلسه را مشخص و ذخیره کنید.'
-      );
-    }
-    if (liveChairEmail !== userEmail) {
-      throw new Error('بستن و قفل نهایی صورت‌جلسه فقط توسط رئیس جلسه امکان‌پذیر است.');
+    if (!liveCreatorUid || liveCreatorUid !== user.uid) {
+      throw new Error('بستن و قفل نهایی صورت‌جلسه فقط توسط دبیر جلسه (ایجادکننده) امکان‌پذیر است.');
     }
 
     // Verify at least 2/3 of present attendees (حاضرین و با تأخیر) have approved before allowing close
@@ -1792,7 +1729,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const docPath = `minutes/${minutesId}`;
     const closedByName = toPersianDigits(
-      user.displayName || liveChairName || userEmail
+      user.displayName || liveCreatorName || userEmail
     ).slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
     const closedAtLabel = formatPersianDateTime(Date.now()).slice(
       0,
@@ -1816,8 +1753,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       await appendMinutesChangeLog({
         minutesId,
         actionType: 'closed',
-        summary: 'تایید نهایی و بستن صورت‌جلسه توسط رئیس جلسه',
-        changes: ['تایید نهایی و بستن صورت‌جلسه توسط رئیس جلسه'],
+        summary: 'تایید نهایی و بستن صورت‌جلسه توسط دبیر جلسه',
+        changes: ['تایید نهایی و بستن صورت‌جلسه توسط دبیر جلسه'],
         participantEmails: liveParticipantEmails,
       });
     } catch (error) {

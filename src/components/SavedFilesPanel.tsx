@@ -13,7 +13,6 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { normalizeEmail } from '../firebase/schemas';
 import type { SavedMinutesFile } from '../types/minutes';
 import { handlePersianDigitInput, toPersianDigits } from '../utils/persianNumbers';
 import { LoadingSpinner } from './LoadingSpinner';
@@ -176,7 +175,7 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
   authReady,
   isSigningIn,
   currentUserUid,
-  currentUserEmail,
+  currentUserEmail: _currentUserEmail,
   onSignIn,
   files,
   filesLoading,
@@ -205,8 +204,6 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
       setStatusFilter('open');
     }
   }, [defaultFilterNonce]);
-
-  const normalizedMyEmail = normalizeEmail(currentUserEmail);
 
   const statusCounts = useMemo(() => {
     const openCount = files.filter((f) => f.status !== 'closed').length;
@@ -367,7 +364,7 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => handlePersianDigitInput(e, setSearchQuery)}
-                placeholder="جستجو بر اساس عنوان، نام گروه، رئیس، دبیر، مصوبات یا متن..."
+                placeholder="جستجو بر اساس عنوان، نام گروه، دبیر، مصوبات یا متن..."
                 className="w-full rounded-md border border-slate-300 bg-white pr-8 pl-8 py-2 text-xs focus:border-blue-600 focus:outline-none"
               />
               {hasActiveSearch && (
@@ -425,9 +422,7 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
               const isConfirmDelete = confirmDeleteId === file.id;
               const isClosed = file.status === 'closed';
               const isCreator = file.creatorUid === currentUserUid;
-              const isChair =
-                Boolean(normalizedMyEmail) && file.chairpersonEmail === normalizedMyEmail;
-              const canEditThis = !isClosed && (file.source === 'personal' || isCreator || isChair);
+              const canEditThis = !isClosed && (file.source === 'personal' || isCreator);
               const canDeleteThis = !isClosed && (file.source === 'personal' || isCreator);
 
               return (
@@ -492,7 +487,7 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
                           {isClosed ? (
                             <>
                               <Lock className="w-3 h-3" />
-                              بسته (تایید رئیس)
+                              بسته (تایید دبیر)
                             </>
                           ) : (
                             <>
@@ -507,9 +502,8 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
                       <div className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
                         {[
                           file.groupName ? `گروه: ${toPersianDigits(file.groupName)}` : '',
-                          file.creatorName ? `دبیر: ${toPersianDigits(file.creatorName)}` : '',
-                          file.chairpersonName
-                            ? `رئیس جلسه: ${toPersianDigits(file.chairpersonName)}${isChair ? ' (شما)' : ''}`
+                          file.creatorName
+                            ? `دبیر جلسه: ${toPersianDigits(file.creatorName)}${isCreator ? ' (شما)' : ''}`
                             : '',
                           file.participantEmails.length > 1
                             ? `${toPersianDigits(file.participantEmails.length)} عضو`

@@ -143,7 +143,7 @@ export function buildClosedMinutesEmailContent(args: {
   meetingDate: string;
   closedAtLabel: string;
   groupName: string;
-  chairpersonName: string;
+  closedByName: string;
   resolutions: AgendaItem[];
   decisions: DecisionItem[];
 }): { subject: string; htmlBody: string } {
@@ -177,7 +177,7 @@ export function buildClosedMinutesEmailContent(args: {
         <div style="font-size:12px;color:#047857;font-weight:bold;margin-bottom:6px;">تایید نهایی و قفل صورت‌جلسه</div>
         <h2 style="margin:0 0 12px;font-size:18px;color:#0f172a;">${escapeHtml(docTitle)}</h2>
         <p style="margin:0 0 14px;font-size:13px;color:#334155;">
-          این صورت‌جلسه توسط رئیس جلسه (<strong>${escapeHtml(toPersianDigits(args.chairpersonName || 'رئیس جلسه'))}</strong>) در تاریخ <strong>${escapeHtml(
+          این صورت‌جلسه توسط دبیر جلسه (<strong>${escapeHtml(toPersianDigits(args.closedByName || 'دبیر جلسه'))}</strong>) در تاریخ <strong>${escapeHtml(
             toPersianDigits(args.closedAtLabel || '')
           )}</strong> تایید نهایی و بسته شد. از این پس سند غیرقابل ویرایش است.
         </p>
