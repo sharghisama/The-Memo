@@ -1545,7 +1545,7 @@ export default function App() {
                             type="button"
                             disabled={isExporting}
                             onClick={() => void handleExportWord()}
-                            style={{ fontSize: '12.5px' }}
+                            style={{ fontSize: '11.5px' }}
                             className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                           >
                             {isExporting ? (
@@ -1756,7 +1756,7 @@ export default function App() {
                       type="button"
                       disabled={isExporting}
                       onClick={() => void handleExportWord()}
-                      style={{ fontSize: '12.5px' }}
+                      style={{ fontSize: '11.5px' }}
                       className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                     >
                       {isExporting ? (

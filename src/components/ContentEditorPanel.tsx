@@ -531,12 +531,13 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         className="no-print border border-slate-200 bg-slate-50/70 rounded-lg p-4 space-y-3 scroll-mt-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-slate-900">تبدیل هوشمند یادداشت خام</h3>
+          <h3 className="text-sm font-bold text-slate-900" style={{ fontSize: '14.75px' }}>تبدیل هوشمند یادداشت خام</h3>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-950 transition-colors whitespace-nowrap"
+              style={{ fontSize: '11.5px' }}
+              className="inline-flex items-center gap-1.5 font-medium text-slate-700 hover:text-slate-950 transition-colors whitespace-nowrap"
             >
               <FileUp className="w-3.5 h-3.5" />
               بارگذاری فایل (.docx / .txt)
@@ -639,7 +640,8 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
             type="button"
             disabled={isParsing}
             onClick={handleSmartConvert}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap"
+            style={{ fontSize: '14.5px' }}
+            className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap"
           >
             {isParsing ? (
               <>
