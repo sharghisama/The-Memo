@@ -31,13 +31,17 @@ function normalizeAnyStringsToPersian<T>(value: T): T {
   return value;
 }
 
-function createAiClient(apiKey: string | undefined): GoogleGenAI {
+function createAiClient(
+  apiKey: string | undefined,
+  apiVersion = 'v1beta'
+): GoogleGenAI {
   const key = (apiKey || '').trim();
   if (!key) {
     throw new Error('کلید API جمنای (GEMINI_API_KEY) در تنظیمات سرور تعریف نشده است.');
   }
   return new GoogleGenAI({
     apiKey: key,
+    apiVersion,
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -806,3 +810,207 @@ export async function analyzeMinutesWithAi(
     return formatAiError(err, 'خطا در تحلیل صورت‌جلسات');
   }
 }
+
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/aac',
+  'audio/flac',
+  'audio/m4a',
+  'audio/x-m4a',
+]);
+
+function normalizeAudioMimeType(rawMimeType: unknown): string {
+  if (typeof rawMimeType !== 'string' || !rawMimeType.trim()) {
+    return 'audio/webm';
+  }
+  const base = rawMimeType.split(';')[0].trim().toLowerCase();
+  if (base === 'audio/x-m4a' || base === 'audio/m4a') {
+    return 'audio/mp4';
+  }
+  if (ALLOWED_AUDIO_MIME_TYPES.has(base)) {
+    return base;
+  }
+  return 'audio/webm';
+}
+
+async function refineTranscriptForMinutes(
+  ai: GoogleGenAI,
+  rawTranscript: string,
+  targetSectionLabel: string
+): Promise<string> {
+  const cleanedRaw = rawTranscript.trim();
+  if (!cleanedRaw) return '';
+
+  const sectionHint = targetSectionLabel
+    ? `\nبخش مقصد انتخاب‌شده توسط کاربر: «${targetSectionLabel}». متن را متناسب با ساختار همین بخش شسته‌رفته و آماده کن.`
+    : '';
+
+  const systemInstruction = `تو یک ویراستار و تحلیل‌گر حرفه‌ای صورت‌جلسات اداری و سازمانی به زبان فارسی هستی.
+وظیفه تو این است که متن خام پیاده‌شده از صدای ضبط‌شده در جلسه را تحلیل کنی و آن را به متن شسته‌رفته، رسمی، منسجم و آماده برای درج در کادر «تبدیل هوشمند صورت‌جلسه» تبدیل کنی.
+
+قوانین الزامی:
+۱. حشوهای گفتاری، تپق‌ها، تکیه‌کلام‌ها و تکرارهای بی‌معنی (مانند «اِ»، «خب»، «عرض کنم»، «ببینید»، «چیزه» و جملات ناتمام تکراری) را حذف کن.
+۲. لحن محاوره‌ای و پراکنده را به نثر رسمی، شفاف و اداری مناسب صورت‌جلسه تبدیل کن.
+۳. تمام اطلاعات واقعی شامل نام افراد، سمت‌ها، تاریخ‌ها، ساعت‌ها، اعداد و ارقام، عناوین، دستور جلسات، شرح مذاکرات، مصوبات، اقدامات، مسئولان پیگیری و مهلت‌ها را دقیق و کامل حفظ کن. هرگز اطلاعاتی را از خودت اضافه یا حدس نزن.
+۴. اگر گوینده به چند نکته، بند، مصوبه یا اقدام جداگانه اشاره کرده است، آن‌ها را با خط جدید و ساختار تمیز و خوانا تفکیک کن تا مرحله بعدی (تبدیل هوشمند به ساختار صورت‌جلسه) با بیشترین دقت انجام شود.
+۵. فقط و فقط متن نهاییِ پالایش‌شده را برگردان. هیچ مقدمه، توضیح، برچسب، نقل‌قول اضافه یا نشانه‌گذاری Markdown (مانند ** یا # یا \`\`\`) ننویس.${sectionHint}`;
+
+  const retryDelaysMs = [0, 700];
+  let lastError: unknown;
+
+  for (let i = 0; i < retryDelaysMs.length; i += 1) {
+    if (retryDelaysMs[i] > 0) {
+      await sleep(retryDelaysMs[i]);
+    }
+    try {
+      const response = await nextWithTimeout(
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `متن خام پیاده‌شده از صدای ضبط‌شده:\n${cleanedRaw}`,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        }),
+        45000
+      );
+      const polished = (response.text ?? '')
+        .replace(/^```(?:\w+)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      if (polished) {
+        return polished;
+      }
+      return cleanedRaw;
+    } catch (err: unknown) {
+      lastError = err;
+      if (!isTransientAiError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+export async function transcribeAudioWithAi(
+  body: Record<string, unknown>,
+  apiKey: string | undefined
+): Promise<ApiHandlerResult> {
+  try {
+    const rawBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    if (!rawBase64) {
+      return {
+        status: 400,
+        body: { error: 'داده صوتی برای تبدیل به متن ارسال نشده است.' },
+      };
+    }
+
+    // Reject overly large payloads (> ~18MB decoded / 24MB base64)
+    if (rawBase64.length > 24 * 1024 * 1024) {
+      return {
+        status: 413,
+        body: { error: 'حجم فایل صوتی ضبط‌شده بیش از حد مجاز است. لطفاً ضبط را در بخش‌های کوتاه‌تر انجام دهید.' },
+      };
+    }
+
+    const mimeType = normalizeAudioMimeType(body?.mimeType);
+    const targetSectionLabel =
+      typeof body?.targetSectionLabel === 'string'
+        ? body.targetSectionLabel.trim().slice(0, 80)
+        : '';
+    const ai = createAiClient(apiKey);
+
+    const audioPart = {
+      inlineData: {
+        mimeType,
+        data: rawBase64,
+      },
+    };
+
+    // Stage 1: Accurate speech-to-text transcription using gemini-3.5-transcribe
+    const retryDelaysMs = [0, 800, 1800];
+    let lastError: unknown;
+    let rawTranscript = '';
+
+    for (let i = 0; i < retryDelaysMs.length; i += 1) {
+      if (retryDelaysMs[i] > 0) {
+        await sleep(retryDelaysMs[i]);
+      }
+      try {
+        const response = await nextWithTimeout(
+          ai.models.generateContent({
+            model: 'gemini-3.5-transcribe',
+            contents: {
+              parts: [
+                audioPart,
+                {
+                  text: 'Transcribe this audio accurately. Output only the spoken words with proper punctuation and no extra commentary or markdown. If the speech is Persian (Farsi), write natural Persian script.',
+                },
+              ],
+            },
+          }),
+          60000
+        );
+        rawTranscript = (response.text ?? '').trim();
+        lastError = undefined;
+        break;
+      } catch (err: unknown) {
+        lastError = err;
+        if (!isTransientAiError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    if (lastError) {
+      throw lastError;
+    }
+
+    if (!rawTranscript) {
+      return {
+        status: 200,
+        body: {
+          text: '',
+          rawTranscript: '',
+          refined: false,
+        },
+      };
+    }
+
+    // Stage 2: Background analysis & refinement into clean meeting-minutes notes
+    let finalText = rawTranscript;
+    let refined = false;
+    try {
+      const polished = await refineTranscriptForMinutes(
+        ai,
+        rawTranscript,
+        targetSectionLabel
+      );
+      if (polished) {
+        finalText = polished;
+        refined = true;
+      }
+    } catch (refineErr: unknown) {
+      console.warn('Background transcript refinement fell back to raw transcript:', refineErr);
+    }
+
+    return {
+      status: 200,
+      body: {
+        text: toPersianDigitsServer(finalText),
+        rawTranscript: toPersianDigitsServer(rawTranscript),
+        refined,
+      },
+    };
+  } catch (err: unknown) {
+    console.error('Error in transcribeAudioWithAi:', err);
+    return formatAiError(err, 'خطا در تبدیل و تحلیل صدا');
+  }
+}
+

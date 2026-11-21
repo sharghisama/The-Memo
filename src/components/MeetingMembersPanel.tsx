@@ -594,7 +594,7 @@ export const MeetingMembersPanel: React.FC<MeetingMembersPanelProps> = ({
                 فهرست حضار متصل کرده است. آیا این وضعیت را تایید می‌کنید؟
                 {getNormalizedAttendanceStatus(myLinkedAttendee) !== 'absent' && (
                   <span className="block text-[11px] text-amber-900/90 mt-1">
-                    نکته: زدن دکمه «تایید صورت‌جلسه» در پیش‌نمایش زنده نیز همزمان به منزله تایید حضور و محتوای صورت‌جلسه است.
+                    نکته: زدن دکمه «تایید صورت‌جلسه» در نمایش زنده نیز همزمان به منزله تایید حضور و محتوای صورت‌جلسه است.
                   </span>
                 )}
               </p>

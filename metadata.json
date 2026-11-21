@@ -1,7 +1,7 @@
 {
   "name": "صورت‌جلسه‌ساز حرفه‌ای",
   "description": "تبدیل هوشمند یادداشت‌ها و صورت‌جلسات خام به فرمت رسمی و سازمانی دلخواه با قابلیت شخصی‌سازی سربرگ، لوگو، چیدمان و خروجی استاندارد Word (.docx)",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

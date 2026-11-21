@@ -8,6 +8,7 @@ import {
   parseActionsWithAi,
   parseMinutesWithAi,
   toPersianDigitsServer,
+  transcribeAudioWithAi,
 } from './server/aiHandlers.ts';
 import { generateMinutesPdfBuffer } from './server/pdfGenerator.ts';
 import type {
@@ -26,7 +27,7 @@ const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -50,6 +51,14 @@ async function startServer() {
 
   app.post('/api/analyze-minutes', async (req, res) => {
     const result = await analyzeMinutesWithAi(
+      req.body as Record<string, unknown>,
+      process.env.GEMINI_API_KEY
+    );
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/transcribe-audio', async (req, res) => {
+    const result = await transcribeAudioWithAi(
       req.body as Record<string, unknown>,
       process.env.GEMINI_API_KEY
     );

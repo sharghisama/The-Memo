@@ -719,7 +719,7 @@ export const SavedFilesPanel: React.FC<SavedFilesPanelProps> = ({
                           onPreviewFile(file);
                         }
                       }}
-                      title="کلیک برای نمایش در پیش‌نمایش زنده"
+                      title="کلیک برای مشاهده در نمایش زنده"
                       className="group space-y-1.5 cursor-pointer rounded-md -m-1.5 p-1.5 transition-colors hover:bg-slate-50/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
                     >
                       <div className="flex items-start justify-between gap-2">

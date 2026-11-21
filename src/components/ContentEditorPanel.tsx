@@ -4,8 +4,11 @@ import {
   ChevronDown,
   FileUp,
   Loader2,
+  Mic,
   Plus,
+  SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
   AlertCircle,
   CheckCircle2,
@@ -92,10 +95,229 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
   const [rawText, setRawText] = useState('');
   const [selectedSmartTarget, setSelectedSmartTarget] = useState<SmartConvertTarget>('all');
   const [smartConvertMode, setSmartConvertMode] = useState<'append' | 'replace'>('append');
+  const [showConverterTools, setShowConverterTools] = useState(false);
+  const [isRecordingAudio, setIsRecordingAudio] = useState(false);
+  const [isTranscribingAudio, setIsTranscribingAudio] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [isParsing, setIsParsing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [parseSuccess, setParseSuccess] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
+  const isUnmountedRef = useRef(false);
+
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    return () => {
+      isUnmountedRef.current = true;
+      if (recordingTimerRef.current !== null) {
+        window.clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore cleanup stop errors
+        }
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+      }
+    };
+  }, []);
+
+  const formatRecordingDuration = (totalSeconds: number): string => {
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = totalSeconds % 60;
+    return toPersianDigits(
+      `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+    );
+  };
+
+  const blobToBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIndex = result.indexOf(',');
+        resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('خطا در خواندن فایل صوتی ضبط‌شده'));
+      reader.readAsDataURL(blob);
+    });
+
+  const transcribeRecordedBlob = async (blob: Blob, fallbackMimeType: string) => {
+    if (isUnmountedRef.current) return;
+    if (!blob.size) {
+      setParseError('صدایی ضبط نشد. لطفاً دوباره تلاش کنید.');
+      return;
+    }
+
+    setIsTranscribingAudio(true);
+    setParseError(null);
+    setParseSuccess(null);
+
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const res = await fetch('/api/transcribe-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64,
+          mimeType: blob.type || fallbackMimeType || 'audio/webm',
+          targetSectionLabel:
+            selectedSmartTarget === 'all' ? '' : selectedSmartTargetLabel,
+        }),
+      });
+      const json = await readApiJson<{ text?: string; error?: string }>(
+        res,
+        'خطا در تحلیل و تبدیل صدا به متن.'
+      );
+
+      const transcribed = toPersianDigits((json?.text || '').trim());
+      if (!transcribed) {
+        setParseError('گفتاری در صدای ضبط‌شده تشخیص داده نشد. لطفاً واضح‌تر صحبت کنید و دوباره تلاش کنید.');
+        return;
+      }
+
+      if (!isUnmountedRef.current) {
+        setRawText((prev) => {
+          const existing = prev.trim();
+          return existing ? `${existing}\n${transcribed}` : transcribed;
+        });
+        setParseSuccess('صدای ضبط‌شده تحلیل و متن رسمی آن به کادر تبدیل هوشمند اضافه شد. می‌توانید ضبط بعدی را انجام دهید یا دکمه تبدیل هوشمند را بزنید.');
+      }
+    } catch (err: unknown) {
+      if (!isUnmountedRef.current) {
+        setParseError(
+          err instanceof Error ? err.message : 'خطا در تحلیل و تبدیل صدا به متن.'
+        );
+      }
+    } finally {
+      if (!isUnmountedRef.current) {
+        setIsTranscribingAudio(false);
+      }
+    }
+  };
+
+  const handleToggleAudioRecording = async () => {
+    if (isTranscribingAudio) return;
+
+    if (isRecordingAudio) {
+      if (recordingTimerRef.current !== null) {
+        window.clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
+      setIsRecordingAudio(false);
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+      return;
+    }
+
+    setParseError(null);
+    setParseSuccess(null);
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setParseError('مرورگر شما از قابلیت ضبط صدا پشتیبانی نمی‌کند.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const candidateMimeTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/ogg',
+      ];
+      const chosenMimeType =
+        candidateMimeTypes.find(
+          (type) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(type)
+        ) || '';
+
+      const recorder = chosenMimeType
+        ? new MediaRecorder(stream, { mimeType: chosenMimeType })
+        : new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        if (recordingTimerRef.current !== null) {
+          window.clearInterval(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
+        stream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        if (!isUnmountedRef.current) {
+          setIsRecordingAudio(false);
+          setParseError('خطایی هنگام ضبط صدا رخ داد. لطفاً دوباره تلاش کنید.');
+        }
+      };
+
+      recorder.onstop = () => {
+        if (recordingTimerRef.current !== null) {
+          window.clearInterval(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
+        stream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+
+        const mimeType = recorder.mimeType || chosenMimeType || 'audio/webm';
+        const recordedBlob = new Blob(audioChunksRef.current, { type: mimeType });
+        audioChunksRef.current = [];
+
+        if (!isUnmountedRef.current) {
+          setIsRecordingAudio(false);
+          setRecordingSeconds(0);
+          void transcribeRecordedBlob(recordedBlob, mimeType);
+        }
+      };
+
+      recorder.start();
+      setRecordingSeconds(0);
+      setIsRecordingAudio(true);
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((prev) => prev + 1);
+      }, 1000);
+    } catch (err: unknown) {
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+      }
+      const errName = err instanceof DOMException ? err.name : '';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setParseError('دسترسی به میکروفون رد شد. لطفاً مجوز میکروفون را در مرورگر فعال کنید.');
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setParseError('میکروفونی روی دستگاه شما شناسایی نشد.');
+      } else {
+        setParseError('امکان دسترسی به میکروفون فراهم نشد. لطفاً تنظیمات مرورگر را بررسی کنید.');
+      }
+    }
+  };
 
   useEffect(() => {
     setShowFullEditor(hasAnyContent);
@@ -262,7 +484,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       className="lg:hidden inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 transition-colors"
     >
       <ArrowUp className="w-3 h-3" />
-      <span>پیش‌نمایش زنده</span>
+      <span>نمایش زنده</span>
     </button>
   );
 
@@ -570,14 +792,58 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900" style={{ fontSize: '14.75px' }}>تبدیل هوشمند یادداشت خام</h3>
           <div className="flex items-center gap-2">
+            {!showConverterTools && (isRecordingAudio || isTranscribingAudio) && (
+              <button
+                type="button"
+                disabled={isTranscribingAudio}
+                onClick={() => void handleToggleAudioRecording()}
+                style={{ fontSize: '11px' }}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-semibold transition-colors whitespace-nowrap ${
+                  isRecordingAudio
+                    ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100'
+                    : 'border-blue-200 bg-blue-50 text-blue-800'
+                }`}
+              >
+                {isTranscribingAudio ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    تحلیل صدا...
+                  </>
+                ) : (
+                  <>
+                    <span className="h-2 w-2 rounded-full bg-red-600 animate-pulse" />
+                    توقف ضبط ({formatRecordingDuration(recordingSeconds)})
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              role="switch"
+              aria-checked={showConverterTools}
+              onClick={() => setShowConverterTools((prev) => !prev)}
               style={{ fontSize: '11.5px' }}
-              className="inline-flex items-center gap-1.5 font-medium text-slate-700 hover:text-slate-950 transition-colors whitespace-nowrap"
+              className={`inline-flex items-center gap-2 rounded-md border px-2.5 py-1 font-semibold transition-colors whitespace-nowrap ${
+                showConverterTools
+                  ? 'border-blue-300 bg-blue-50 text-blue-900'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-950'
+              }`}
             >
-              <FileUp className="w-3.5 h-3.5" />
-              بارگذاری فایل (.docx / .txt)
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>ابزار</span>
+              <span
+                dir="ltr"
+                aria-hidden="true"
+                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                  showConverterTools ? 'bg-blue-700' : 'bg-slate-300'
+                }`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                    showConverterTools ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </span>
             </button>
             <input
               ref={fileInputRef}
@@ -589,62 +855,115 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           </div>
         </div>
 
-        {/* Target Section Dropdown & Mode Selector for Smart Conversion */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-slate-200 bg-white px-3 py-2">
-          <div className="flex items-center gap-2 min-w-0 flex-1 sm:flex-initial">
-            <label
-              htmlFor="smart-convert-target-select"
-              className="text-[11px] font-bold text-slate-700 whitespace-nowrap shrink-0"
-            >
-              بخش مقصد:
-            </label>
-            <div className="relative min-w-[180px] flex-1 sm:flex-initial">
-              <select
-                id="smart-convert-target-select"
-                value={selectedSmartTarget}
-                onChange={(e) => {
-                  setSelectedSmartTarget(e.target.value as SmartConvertTarget);
-                  setParseError(null);
-                }}
-                style={{ fontSize: '11.5px' }}
-                className="w-full appearance-none rounded-md border border-slate-300 bg-slate-50/70 pr-2.5 pl-7 py-1.5 font-semibold text-slate-900 hover:border-blue-400 focus:border-blue-600 focus:bg-white focus:outline-none transition-colors"
-              >
-                <option value="all">کل صورت‌جلسه</option>
-                {SMART_CONVERT_TOPICS.map((topic) => (
-                  <option key={topic.id} value={topic.id}>
-                    {topic.label}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+        {/* Collapsible Converter Tools Box (File Upload, Audio Transcription, Target Section, Append/Replace Mode) */}
+        {showConverterTools && (
+          <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+              <span className="text-[11px] font-bold text-slate-700">
+                ورود یادداشت:
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isTranscribingAudio || isParsing}
+                  onClick={() => void handleToggleAudioRecording()}
+                  style={{ fontSize: '11.5px' }}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors whitespace-nowrap disabled:opacity-60 ${
+                    isRecordingAudio
+                      ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100'
+                      : isTranscribingAudio
+                        ? 'border-blue-300 bg-blue-50 text-blue-800'
+                        : 'border-slate-300 bg-slate-50/70 text-slate-700 hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-900'
+                  }`}
+                >
+                  {isTranscribingAudio ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      در حال تحلیل و پالایش متن...
+                    </>
+                  ) : isRecordingAudio ? (
+                    <>
+                      <span className="h-2 w-2 rounded-full bg-red-600 animate-pulse" />
+                      <Square className="w-3 h-3 fill-current" />
+                      توقف ضبط ({formatRecordingDuration(recordingSeconds)})
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="w-3.5 h-3.5" />
+                      ضبط صدا به متن
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={isRecordingAudio || isTranscribingAudio}
+                  onClick={() => fileInputRef.current?.click()}
+                  style={{ fontSize: '11.5px' }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50/70 px-2.5 py-1 font-medium text-slate-700 hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  بارگذاری فایل (.docx / .txt)
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 min-w-0 flex-1 sm:flex-initial">
+                <label
+                  htmlFor="smart-convert-target-select"
+                  className="text-[11px] font-bold text-slate-700 whitespace-nowrap shrink-0"
+                >
+                  بخش مقصد:
+                </label>
+                <div className="relative min-w-[180px] flex-1 sm:flex-initial">
+                  <select
+                    id="smart-convert-target-select"
+                    value={selectedSmartTarget}
+                    onChange={(e) => {
+                      setSelectedSmartTarget(e.target.value as SmartConvertTarget);
+                      setParseError(null);
+                    }}
+                    style={{ fontSize: '11.5px' }}
+                    className="w-full appearance-none rounded-md border border-slate-300 bg-slate-50/70 pr-2.5 pl-7 py-1.5 font-semibold text-slate-900 hover:border-blue-400 focus:border-blue-600 focus:bg-white focus:outline-none transition-colors"
+                  >
+                    <option value="all">کل صورت‌جلسه</option>
+                    {SMART_CONVERT_TOPICS.map((topic) => (
+                      <option key={topic.id} value={topic.id}>
+                        {topic.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
+              </div>
+
+              <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSmartConvertMode('append')}
+                  className={`rounded px-2 py-1 text-[11px] transition-colors ${
+                    smartConvertMode === 'append'
+                      ? 'bg-white text-blue-800 font-bold shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  افزودن به موارد فعلی
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSmartConvertMode('replace')}
+                  className={`rounded px-2 py-1 text-[11px] transition-colors ${
+                    smartConvertMode === 'replace'
+                      ? 'bg-white text-blue-800 font-bold shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  جایگزینی در بخش انتخابی
+                </button>
+              </div>
             </div>
           </div>
-
-          <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px] shrink-0">
-            <button
-              type="button"
-              onClick={() => setSmartConvertMode('append')}
-              className={`rounded px-2 py-1 text-[11px] transition-colors ${
-                smartConvertMode === 'append'
-                  ? 'bg-white text-blue-800 font-bold shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              افزودن به موارد فعلی
-            </button>
-            <button
-              type="button"
-              onClick={() => setSmartConvertMode('replace')}
-              className={`rounded px-2 py-1 text-[11px] transition-colors ${
-                smartConvertMode === 'replace'
-                  ? 'bg-white text-blue-800 font-bold shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              جایگزینی در بخش انتخابی
-            </button>
-          </div>
-        </div>
+        )}
 
         <textarea
           value={rawText}
@@ -655,7 +974,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
               ? 'متن جلسه یا یادداشت‌های خام را اینجا وارد کنید تا به صورت هوشمند در کل صورت‌جلسه ساختاردهی شود...'
               : `متن یا یادداشت مربوط به «${selectedSmartTargetLabel}» را اینجا وارد کنید تا فقط به همین بخش اضافه شود...`
           }
-          className="w-full rounded-md border border-slate-300 bg-white px-3 py-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+          className="w-full h-[200.69px] rounded-md border border-slate-300 bg-white px-3 py-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
         />
 
         {parseError && (
@@ -675,7 +994,7 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <button
             type="button"
-            disabled={isParsing}
+            disabled={isParsing || isRecordingAudio || isTranscribingAudio}
             onClick={handleSmartConvert}
             style={{ fontSize: '14.5px' }}
             className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-700 px-4 py-2 font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap"
@@ -701,14 +1020,14 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       {!isReadOnly && !showFullEditor ? (
         <div className="no-print rounded-lg border border-dashed border-blue-300 bg-blue-50/60 p-4 text-center space-y-2.5">
           <div className="text-xs font-semibold text-blue-900 leading-relaxed">
-            پس از انجام تبدیل هوشمند یادداشت خام فوق، پیش‌نمایش زنده و سایر بخش‌های ویرایش صورت‌جلسه برای شما نمایش داده می‌شوند.
+            پس از انجام تبدیل هوشمند یادداشت خام فوق، نمایش زنده و سایر بخش‌های ویرایش صورت‌جلسه برای شما نمایش داده می‌شوند.
           </div>
           <button
             type="button"
             onClick={() => setShowFullEditor(true)}
             className="inline-flex items-center justify-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors"
           >
-            نمایش پیش‌نمایش زنده و ورود به ویرایش کامل
+            مشاهده نمایش زنده و ورود به ویرایش کامل
           </button>
         </div>
       ) : (
@@ -722,21 +1041,6 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
 
           {/* 3. Editing Elements below Live Preview */}
           <div className={`no-print space-y-5 pt-1 ${isReadOnly ? 'opacity-80' : ''}`}>
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
-              <div>
-                <h2 className="text-sm font-extrabold text-slate-900">
-                  {isReadOnly
-                    ? 'مشاهده محتوای صورت‌جلسه (فقط خواندنی)'
-                    : 'بخش‌های ویرایش و تکمیل صورت‌جلسه'}
-                </h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  {isReadOnly
-                    ? 'امکان ویرایش فقط برای دبیر جلسه (ایجادکننده صورت‌جلسه) فعال است. می‌توانید روی بخش‌ها در پیش‌نمایش نظر بگذارید و صورت‌جلسه را تایید کنید.'
-                    : 'با کلیک روی آیکون ویرایش کنار هر بخش در پیش‌نمایش زنده، مستقیماً به همان بخش هدایت می‌شوید.'}
-                </p>
-              </div>
-            </div>
-
             <fieldset disabled={isReadOnly} className="space-y-5">
 
       {/* Core Metadata */}

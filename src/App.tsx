@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkCheck,
   Check,
+  ChevronDown,
   FilePlus2,
   FileText,
   FolderKanban,
@@ -9,6 +10,7 @@ import {
   Link2,
   Loader2,
   Lock,
+  LockOpen,
   LogIn,
   LogOut,
   Mail,
@@ -41,7 +43,6 @@ import { ShareMinutesModal } from './components/ShareMinutesModal';
 import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 import {
   DEFAULT_TEMPLATE_CONFIG,
-  LAYOUT_PRESETS,
   SAMPLE_MINUTES_DATA,
 } from './data/presets';
 import { type InvitePreviewInfo, useFirebase } from './firebase/FirebaseProvider';
@@ -309,6 +310,58 @@ export default function App() {
   latestSavedSnapshotRef.current = savedSnapshot;
   const [zoom, setZoom] = useState<number>(0.88);
   const [panelWidth, setPanelWidth] = useState<number>(480);
+  const [lockTooltipOpen, setLockTooltipOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [managementMenuOpen, setManagementMenuOpen] = useState(false);
+  const lockTooltipRef = useRef<HTMLDivElement>(null);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
+  const managementMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!lockTooltipOpen && !profileMenuOpen && !managementMenuOpen) return;
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (
+        lockTooltipOpen &&
+        lockTooltipRef.current &&
+        target &&
+        !lockTooltipRef.current.contains(target)
+      ) {
+        setLockTooltipOpen(false);
+      }
+      if (
+        profileMenuOpen &&
+        profileMenuRef.current &&
+        target &&
+        !profileMenuRef.current.contains(target)
+      ) {
+        setProfileMenuOpen(false);
+      }
+      if (
+        managementMenuOpen &&
+        managementMenuRef.current &&
+        target &&
+        !managementMenuRef.current.contains(target)
+      ) {
+        setManagementMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setLockTooltipOpen(false);
+        setProfileMenuOpen(false);
+        setManagementMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [lockTooltipOpen, profileMenuOpen, managementMenuOpen]);
   const [externalJumpRequest, setExternalJumpRequest] = useState<{
     section: EditableSectionKey;
     nonce: number;
@@ -723,11 +776,11 @@ export default function App() {
       const titleDisplay = toPersianDigits(found.title || found.fileName || 'صورت‌جلسه');
       if (wantsConfirm) {
         setInfoBanner(
-          `صورت‌جلسه «${titleDisplay}» در پیش‌نمایش زنده باز شد. لطفاً در کادر تایید حضور پایین پیش‌نمایش، حضور خود را تایید کنید.`
+          `صورت‌جلسه «${titleDisplay}» در نمایش زنده باز شد. لطفاً در کادر تایید حضور پایین نمایش زنده، حضور خود را تایید کنید.`
         );
       } else {
         setInfoBanner((prev) =>
-          prev || `صورت‌جلسه «${titleDisplay}» در مدیریت صورت‌جلسات و پیش‌نمایش زنده برای شما باز شد.`
+          prev || `صورت‌جلسه «${titleDisplay}» در مدیریت صورت‌جلسات و نمایش زنده برای شما باز شد.`
         );
       }
 
@@ -1948,7 +2001,6 @@ export default function App() {
   };
 
   const activeProfiles = user ? cloudTemplates : localProfiles;
-  const presetLabel = LAYOUT_PRESETS[templateConfig.presetId]?.name ?? 'سفارشی';
   const combinedError = bannerError || authError;
   const openFilesCount = cloudFiles.filter((f) => f.status !== 'closed').length;
   const isFullWorkspaceTab = activeTab === 'groups' || activeTab === 'analysis';
@@ -2010,25 +2062,28 @@ export default function App() {
     key: WorkspaceTab;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
-    count?: number;
-    openBadgeCount?: number;
   }[] = [
     { key: 'content', label: 'محتوای صورت‌جلسه', icon: FileText },
     { key: 'members', label: 'اعضای جلسه', icon: UserCheck },
     { key: 'saved', label: 'قالب‌های من', icon: BookmarkCheck },
-    {
-      key: 'files',
-      label: 'مدیریت صورت‌جلسات',
-      icon: FolderKanban,
-      openBadgeCount: user && openFilesCount > 0 ? openFilesCount : undefined,
-    },
-    {
-      key: 'groups',
-      label: 'مدیریت گروه‌ها',
-      icon: Users,
-      count: user ? groups.length : undefined,
-    },
   ];
+
+  const isManagementTabActive = activeTab === 'files' || activeTab === 'groups';
+
+  const handleSelectManagementTab = (target: 'files' | 'groups') => {
+    setManagementMenuOpen(false);
+    if (target === activeTab) return;
+    guardLeaveEditor(() => {
+      setAnalysisScopeRequest(null);
+      setExternalJumpRequest(null);
+      if (target === 'files') {
+        setFilesDefaultStatusFilter('open');
+        setFilesDefaultArchiveMode(false);
+        setFilesTabNonce((n) => n + 1);
+      }
+      setActiveTab(target);
+    });
+  };
 
   if (authStatus === 'checking') {
     return (
@@ -2071,7 +2126,7 @@ export default function App() {
   return (
     <div dir="rtl" className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col bg-slate-100 text-slate-900">
       {/* Three-Zone Top Bar */}
-      <header className="no-print h-16 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4 shrink-0 overflow-x-auto">
+      <header className="no-print relative z-30 h-16 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4 shrink-0">
         <a
           href="/"
           onClick={(e) => {
@@ -2086,39 +2141,49 @@ export default function App() {
         </a>
 
         {/* Quiet Active Document Status */}
-        <div className="hidden md:flex items-center gap-2 text-xs text-slate-600 min-w-0 truncate tabular-nums">
+        <div className="hidden md:flex items-center gap-2 text-xs text-slate-600 min-w-0 tabular-nums">
           {activeFile ? (
             <>
-              <span className="font-bold text-slate-800 truncate max-w-[200px]">
+              <span className="font-bold text-slate-800 truncate max-w-[240px]">
                 {toPersianDigits(minutesData.title.trim() || activeFile.fileName)}
               </span>
-              <span aria-hidden="true">·</span>
-              {activeIsClosed ? (
-                <span className="inline-flex items-center gap-1 text-slate-600 font-semibold whitespace-nowrap">
-                  <Lock className="w-3.5 h-3.5" />
-                  بسته (تایید دبیر)
-                </span>
-              ) : activeCanEdit ? (
-                <span className="text-emerald-700 font-semibold whitespace-nowrap">
-                  {activeIsEditor ? 'باز · امکان ویرایش' : 'باز · دبیر (قابل ویرایش)'}
-                </span>
-              ) : activeCanComment ? (
-                <span className="text-sky-700 font-semibold whitespace-nowrap">
-                  باز · امکان ثبت نظر
-                </span>
-              ) : (
-                <span className="text-amber-700 font-semibold whitespace-nowrap">
-                  باز · مشاهده‌گر
-                </span>
-              )}
-              {activeFile.groupName && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="truncate max-w-[140px]">
-                    گروه: {toPersianDigits(activeFile.groupName)}
-                  </span>
-                </>
-              )}
+              <div
+                ref={lockTooltipRef}
+                className="relative inline-flex items-center shrink-0"
+                onMouseEnter={() => setLockTooltipOpen(true)}
+                onMouseLeave={() => setLockTooltipOpen(false)}
+              >
+                <button
+                  type="button"
+                  onClick={() => setLockTooltipOpen((prev) => !prev)}
+                  aria-label={
+                    activeIsClosed
+                      ? 'بسته (غیر قابل ویرایش)'
+                      : 'باز (قابل ویرایش)'
+                  }
+                  className={`inline-flex items-center justify-center rounded-md p-1 transition-colors ${
+                    activeIsClosed
+                      ? 'text-slate-600 hover:bg-slate-100'
+                      : 'text-emerald-600 hover:bg-emerald-50'
+                  }`}
+                >
+                  {activeIsClosed ? (
+                    <Lock className="w-3.5 h-3.5" />
+                  ) : (
+                    <LockOpen className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                {lockTooltipOpen && (
+                  <div
+                    role="tooltip"
+                    className="absolute top-full right-1/2 translate-x-1/2 mt-1.5 z-50 whitespace-nowrap rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white shadow-lg pointer-events-none"
+                  >
+                    {activeIsClosed
+                      ? 'بسته (غیر قابل ویرایش)'
+                      : 'باز (قابل ویرایش)'}
+                  </div>
+                )}
+              </div>
             </>
           ) : (
             <span className="text-slate-500 whitespace-nowrap">
@@ -2164,31 +2229,68 @@ export default function App() {
           </button>
 
           {authStatus === 'authenticated' && user ? (
-            <div className="flex items-center gap-2 border-r border-slate-200 pr-2.5 mr-0.5 shrink-0">
-              {user.photoURL ? (
-                <img
-                  src={user.photoURL}
-                  alt={toPersianDigits(user.displayName || 'کاربر')}
-                  referrerPolicy="no-referrer"
-                  className="h-7 w-7 rounded-full border border-slate-200 object-cover shrink-0"
-                />
-              ) : (
-                <div className="h-7 w-7 rounded-full bg-blue-700 text-white text-xs font-bold flex items-center justify-center shrink-0">
-                  {(user.displayName || user.email || 'ک').slice(0, 1)}
-                </div>
-              )}
-              <span className="hidden xl:inline text-xs font-medium text-slate-700 max-w-[110px] truncate whitespace-nowrap">
-                {toPersianDigits(user.displayName || user.email || 'حساب من')}
-              </span>
+            <div
+              ref={profileMenuRef}
+              className="relative flex items-center border-r border-slate-200 pr-2.5 mr-0.5 shrink-0"
+            >
               <button
                 type="button"
-                onClick={() => void logout()}
-                title="خروج از حساب کاربری"
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-red-700 hover:border-red-200 transition-colors whitespace-nowrap shrink-0"
+                aria-haspopup="menu"
+                aria-expanded={profileMenuOpen}
+                onClick={() => setProfileMenuOpen((prev) => !prev)}
+                className="inline-flex items-center gap-2 rounded-full p-0.5 pl-1.5 hover:bg-slate-100 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
               >
-                <LogOut className="w-3.5 h-3.5" />
-                خروج
+                {user.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={toPersianDigits(user.displayName || 'کاربر')}
+                    referrerPolicy="no-referrer"
+                    className="h-7 w-7 rounded-full border border-slate-200 object-cover shrink-0"
+                  />
+                ) : (
+                  <div className="h-7 w-7 rounded-full bg-blue-700 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                    {(user.displayName || user.email || 'ک').slice(0, 1)}
+                  </div>
+                )}
+                <span className="hidden xl:inline text-xs font-medium text-slate-700 max-w-[110px] truncate whitespace-nowrap">
+                  {toPersianDigits(user.displayName || user.email || 'حساب من')}
+                </span>
               </button>
+
+              {profileMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute top-full left-0 mt-2 w-56 rounded-xl border border-slate-200 bg-white p-2 shadow-lg z-50"
+                >
+                  <div className="px-2.5 py-2 border-b border-slate-100 space-y-0.5">
+                    {user.displayName && (
+                      <div className="text-xs font-bold text-slate-900 truncate">
+                        {toPersianDigits(user.displayName)}
+                      </div>
+                    )}
+                    {user.email && (
+                      <div
+                        dir="ltr"
+                        className="text-[11px] text-slate-500 truncate text-right"
+                      >
+                        {user.email}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      void logout();
+                    }}
+                    className="mt-1.5 w-full inline-flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 transition-colors"
+                  >
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    خروج از حساب کاربری
+                  </button>
+                </div>
+              )}
             </div>
           ) : authStatus === 'signing-in' ? (
             <button
@@ -2428,54 +2530,135 @@ export default function App() {
       {/* Top Horizontal Navigation Bar */}
       <nav
         aria-label="نوار ناوبری بخش‌ها"
-        className="no-print bg-slate-50 border-b border-slate-200 px-4 py-2 flex items-center gap-1.5 overflow-x-auto shrink-0"
+        className="no-print relative z-20 bg-slate-50 border-b border-slate-200 px-4 py-2 flex items-center justify-between gap-2 shrink-0"
       >
-        {railTabs.map((item) => {
-          const Icon = item.icon;
-          const active = activeTab === item.key;
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => {
-                if (item.key === activeTab) return;
-                guardLeaveEditor(() => {
-                  setAnalysisScopeRequest(null);
-                  setExternalJumpRequest(null);
-                  if (item.key === 'files') {
-                    setFilesDefaultStatusFilter('open');
-                    setFilesDefaultArchiveMode(false);
-                    setFilesTabNonce((n) => n + 1);
-                  }
-                  setActiveTab(item.key);
-                });
-              }}
-              className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                active
-                  ? 'bg-blue-50 text-blue-800 font-bold border border-blue-200'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-950 border border-transparent'
+        <div className="flex items-center gap-1.5 overflow-x-auto min-w-0">
+          {railTabs.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => {
+                  if (item.key === activeTab) return;
+                  guardLeaveEditor(() => {
+                    setAnalysisScopeRequest(null);
+                    setExternalJumpRequest(null);
+                    setActiveTab(item.key);
+                  });
+                }}
+                className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'bg-blue-50 text-blue-800 font-bold border border-blue-200'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-950 border border-transparent'
+                }`}
+              >
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${active ? 'text-blue-700' : 'text-slate-500'}`}
+                />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Leftmost Outline Management Menu Button */}
+        <div ref={managementMenuRef} className="relative shrink-0">
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={managementMenuOpen}
+            onClick={() => setManagementMenuOpen((prev) => !prev)}
+            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs transition-colors whitespace-nowrap bg-transparent ${
+              isManagementTabActive || managementMenuOpen
+                ? 'border-blue-600 text-blue-700 font-bold ring-1 ring-blue-600/20'
+                : 'border-slate-400 text-slate-800 font-semibold hover:border-blue-600 hover:text-blue-700'
+            }`}
+          >
+            <FolderKanban
+              className={`w-4 h-4 shrink-0 ${
+                isManagementTabActive || managementMenuOpen
+                  ? 'text-blue-700'
+                  : 'text-slate-600'
               }`}
+            />
+            <span>مدیریت</span>
+            {user && openFilesCount > 0 && (
+              <span
+                title={`${toPersianDigits(openFilesCount)} صورت‌جلسه باز`}
+                className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none tabular-nums"
+              >
+                {toPersianDigits(openFilesCount)}
+              </span>
+            )}
+            <ChevronDown
+              className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                managementMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {managementMenuOpen && (
+            <div
+              role="menu"
+              className="absolute top-full left-0 mt-1.5 w-52 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg z-50 space-y-1"
             >
-              <Icon
-                className={`w-4 h-4 shrink-0 ${active ? 'text-blue-700' : 'text-slate-500'}`}
-              />
-              <span>{item.label}</span>
-              {typeof item.openBadgeCount === 'number' && item.openBadgeCount > 0 && (
-                <span
-                  title={`${toPersianDigits(item.openBadgeCount)} صورت‌جلسه باز`}
-                  className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none tabular-nums"
-                >
-                  {toPersianDigits(item.openBadgeCount)}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => handleSelectManagementTab('files')}
+                className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs transition-colors ${
+                  activeTab === 'files'
+                    ? 'bg-blue-50 text-blue-800 font-bold'
+                    : 'text-slate-700 font-medium hover:bg-slate-100 hover:text-slate-950'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <FolderKanban
+                    className={`w-4 h-4 shrink-0 ${
+                      activeTab === 'files' ? 'text-blue-700' : 'text-slate-500'
+                    }`}
+                  />
+                  <span>صورت‌جلسات</span>
                 </span>
-              )}
-              {typeof item.count === 'number' && item.count > 0 && (
-                <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
-                  ({toPersianDigits(item.count)})
+                {user && openFilesCount > 0 && (
+                  <span
+                    title={`${toPersianDigits(openFilesCount)} صورت‌جلسه باز`}
+                    className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none tabular-nums"
+                  >
+                    {toPersianDigits(openFilesCount)}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => handleSelectManagementTab('groups')}
+                className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs transition-colors ${
+                  activeTab === 'groups'
+                    ? 'bg-blue-50 text-blue-800 font-bold'
+                    : 'text-slate-700 font-medium hover:bg-slate-100 hover:text-slate-950'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Users
+                    className={`w-4 h-4 shrink-0 ${
+                      activeTab === 'groups' ? 'text-blue-700' : 'text-slate-500'
+                    }`}
+                  />
+                  <span>گروه‌ها</span>
                 </span>
-              )}
-            </button>
-          );
-        })}
+                {user && groups.length > 0 && (
+                  <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
+                    ({toPersianDigits(groups.length)})
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+        </div>
       </nav>
 
       {/* Main Workspace */}
@@ -2536,11 +2719,7 @@ export default function App() {
                     {/* Canvas Toolbar */}
                     <div className="no-print min-h-12 py-2 bg-slate-50 border-b border-slate-200 px-4 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
                       <div className="flex items-center gap-2 text-xs text-slate-600 tabular-nums">
-                        <span className="font-bold text-slate-900">پیش‌نمایش زنده</span>
-                        <span aria-hidden="true">·</span>
-                        <span>قالب {presetLabel}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>قطع {toPersianDigits(templateConfig.pageSize)}</span>
+                        <span className="font-bold text-slate-900">نمایش زنده</span>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -2584,6 +2763,11 @@ export default function App() {
 
                     {/* Paper Sheet Viewport */}
                     <div className="bg-slate-100/80 overflow-x-auto p-4 sm:p-8">
+                      <p className="no-print text-[11px] text-slate-500 text-center mb-3 sm:mb-4">
+                        {Boolean(activeFile && !activeCanEdit)
+                          ? 'امکان ویرایش فقط برای دبیر جلسه (ایجادکننده صورت‌جلسه) فعال است. می‌توانید روی بخش‌ها در نمایش زنده نظر بگذارید و صورت‌جلسه را تایید کنید.'
+                          : 'با کلیک روی آیکون ویرایش کنار هر بخش در نمایش زنده، مستقیماً به همان بخش هدایت می‌شوید.'}
+                      </p>
                       <div className="print-sheet-wrapper w-fit mx-auto">
                         <DocumentPreview
                           data={minutesData}
@@ -2774,11 +2958,7 @@ export default function App() {
               {/* Canvas Toolbar */}
               <div className="no-print min-h-12 py-1.5 bg-slate-50 border-b border-slate-200 px-4 lg:px-5 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
                 <div className="flex items-center gap-2 text-xs text-slate-600 tabular-nums">
-                  <span className="font-semibold text-slate-800">پیش‌نمایش زنده</span>
-                  <span aria-hidden="true">·</span>
-                  <span>قالب {presetLabel}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>قطع {toPersianDigits(templateConfig.pageSize)}</span>
+                  <span className="font-semibold text-slate-800">نمایش زنده</span>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -2825,6 +3005,13 @@ export default function App() {
                 ref={livePreviewScrollRef}
                 className="print-canvas-scroll flex-1 min-h-0 min-w-0 overflow-auto p-6 lg:p-10"
               >
+                {activeTab === 'content' && (
+                  <p className="no-print text-[11px] text-slate-500 text-center mb-3 lg:mb-4">
+                    {Boolean(activeFile && !activeCanEdit)
+                      ? 'امکان ویرایش فقط برای دبیر جلسه (ایجادکننده صورت‌جلسه) فعال است. می‌توانید روی بخش‌ها در نمایش زنده نظر بگذارید و صورت‌جلسه را تایید کنید.'
+                      : 'با کلیک روی آیکون ویرایش کنار هر بخش در نمایش زنده، مستقیماً به همان بخش هدایت می‌شوید.'}
+                  </p>
+                )}
                 <div className="print-sheet-wrapper w-fit mx-auto">
                   <DocumentPreview
                     data={minutesData}

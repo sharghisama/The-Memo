@@ -1322,11 +1322,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                 {myApproval ? (
                   <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
                     <ShieldCheck className="w-4 h-4 text-emerald-700" />
-                    <span>
-                      {isClosed
-                        ? 'محتوای صورت‌جلسه و حضور شما تایید شده است (ثبت دائم روی سند بسته)'
-                        : 'محتوای صورت‌جلسه و حضور شما تایید شده است (با تغییر محتوا یا تغییر وضعیت حضورتان توسط دبیر نیاز به تایید مجدد خواهد بود)'}
-                    </span>
+                    <span>شما حضور خود و محتوای صورت‌جلسه را تأیید کرده‌اید.</span>
                   </div>
                 ) : !isCurrentUserPresentAttendee ? (
                   <div className="text-[11px] text-slate-600 leading-relaxed">
@@ -1373,7 +1369,7 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
                       className="inline-flex items-center gap-2 rounded-md bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
                     >
                       <ShieldCheck className="w-4 h-4" />
-                      این صورت‌جلسه مورد تایید من است (تایید محتوا و حضور)
+                      متن فوق و حضور خود را در جلسه تایید می کنم.
                     </button>
                     {isClosed && (
                       <span className="text-[11px] text-slate-600">
