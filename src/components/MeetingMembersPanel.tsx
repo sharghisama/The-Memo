@@ -76,6 +76,12 @@ interface MeetingMembersPanelProps {
   activeFileId?: string | null;
   approvals?: MinutesApproval[];
   savedAttendees?: Attendee[];
+  savedGroupId?: string;
+  savedGroupName?: string;
+  hasUnsavedChanges?: boolean;
+  isSaving?: boolean;
+  justSaved?: boolean;
+  onSaveChanges?: () => Promise<boolean> | void;
 }
 
 function makeId(prefix: string): string {
@@ -120,6 +126,12 @@ export const MeetingMembersPanel: React.FC<MeetingMembersPanelProps> = ({
   activeFileId = null,
   approvals = [],
   savedAttendees = [],
+  savedGroupId = '',
+  savedGroupName = '',
+  hasUnsavedChanges = false,
+  isSaving = false,
+  justSaved = false,
+  onSaveChanges,
 }) => {
   const canEditAccessList = canManageAccess !== undefined ? canManageAccess : !isReadOnly;
   // Attendance statuses (حاضر / با تأخیر / غایب) and email matching are strictly Secretary-only on saved shared minutes
@@ -287,15 +299,29 @@ export const MeetingMembersPanel: React.FC<MeetingMembersPanelProps> = ({
     const found = groups.find((g) => g.id === groupId);
     if (!found) return;
 
+    // Merge group members with existing participants (preserves secretary & any manually invited members/editors)
+    const mergedMap = new Map<string, ParticipantInfo>();
+    for (const existing of effectiveParticipants) {
+      const em = normalizeEmail(existing.email);
+      if (em) {
+        mergedMap.set(em, { email: em, name: toPersianDigits(existing.name || '') });
+      }
+    }
+    for (const member of found.members) {
+      const em = normalizeEmail(member.email);
+      if (!em) continue;
+      const prev = mergedMap.get(em);
+      const memberName = toPersianDigits(member.name || '');
+      if (!prev || (!prev.name && memberName)) {
+        mergedMap.set(em, { email: em, name: memberName });
+      }
+    }
+
     onCollabChange({
+      ...collabSettings,
       groupId: found.id,
       groupName: found.name,
-      chairpersonEmail: '',
-      chairpersonName: '',
-      participants: found.members.map((m) => ({
-        email: normalizeEmail(m.email),
-        name: toPersianDigits(m.name || ''),
-      })),
+      participants: Array.from(mergedMap.values()),
     });
 
     const nextMinutesPatch: Partial<MeetingMinutesData> = {};
@@ -323,7 +349,9 @@ export const MeetingMembersPanel: React.FC<MeetingMembersPanelProps> = ({
       });
     }
 
-    if (onApplyTemplateConfig) {
+    // Only auto-apply the group's default letterhead template on a brand-new unsaved draft;
+    // on an already-saved minutes, preserve its existing letterhead/logo unless explicitly requested.
+    if (onApplyTemplateConfig && !isSharedSaved && !activeFileId) {
       onApplyTemplateConfig(found.defaultTemplateConfig || DEFAULT_TEMPLATE_CONFIG);
     }
   };
@@ -781,13 +809,107 @@ export const MeetingMembersPanel: React.FC<MeetingMembersPanelProps> = ({
                 className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs focus:border-blue-600 focus:outline-none disabled:bg-slate-100"
               >
                 <option value="">انتخاب دستی اعضا (بدون گروه)</option>
+                {collabSettings.groupId &&
+                  !groups.some((g) => g.id === collabSettings.groupId) && (
+                    <option value={collabSettings.groupId}>
+                      {toPersianDigits(collabSettings.groupName || 'گروه ثبت‌شده')}
+                    </option>
+                  )}
                 {groups.map((grp) => (
                   <option key={grp.id} value={grp.id}>
                     {toPersianDigits(grp.name)} ({toPersianDigits(grp.members.length)} عضو)
                   </option>
                 ))}
               </select>
-              <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">
+
+              {(() => {
+                const currentGroupId = (collabSettings.groupId || '').trim();
+                const persistedGroupId = (savedGroupId || '').trim();
+                const hasPendingGroupChange = currentGroupId !== persistedGroupId;
+                const selectedGroupObj =
+                  groups.find((g) => g.id === currentGroupId) || null;
+
+                if (!canEditAccessList) {
+                  return !isClosed ? (
+                    <p className="text-[10.5px] text-amber-800 mt-1.5 leading-relaxed">
+                      تغییر گروه و اعضای دارای دسترسی فقط در اختیار دبیر جلسه است.
+                    </p>
+                  ) : null;
+                }
+
+                return (
+                  <div className="mt-2 space-y-1.5">
+                    {(hasPendingGroupChange || (hasUnsavedChanges && onSaveChanges)) &&
+                      onSaveChanges && (
+                        <div className="rounded-md border border-blue-200 bg-blue-50/70 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-blue-950 leading-relaxed">
+                            {hasPendingGroupChange
+                              ? currentGroupId
+                                ? `گروه «${toPersianDigits(collabSettings.groupName || selectedGroupObj?.name || 'انتخاب‌شده')}» انتخاب شد. برای اطلاق نهایی به این صورت‌جلسه، ذخیره کنید.`
+                                : 'حذف گروه از این صورت‌جلسه انتخاب شد. برای ثبت نهایی، ذخیره کنید.'
+                              : 'تغییرات بخش اعضا و گروه هنوز ذخیره نشده است.'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => void onSaveChanges()}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                          >
+                            {isSaving ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : justSaved ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : (
+                              <Save className="w-3.5 h-3.5" />
+                            )}
+                            {isSaving
+                              ? 'در حال ذخیره...'
+                              : justSaved
+                                ? 'ذخیره شد'
+                                : 'ذخیره تغییرات'}
+                          </button>
+                        </div>
+                      )}
+
+                    {!hasPendingGroupChange && persistedGroupId && (
+                      <div className="rounded-md border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-emerald-900">
+                        <span className="inline-flex items-center gap-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                          <span>
+                            گروه ثبت‌شده روی این صورت‌جلسه:{' '}
+                            <strong>
+                              «{toPersianDigits(savedGroupName || collabSettings.groupName || 'گروه')}»
+                            </strong>
+                          </span>
+                        </span>
+                      </div>
+                    )}
+
+                    {(isSharedSaved || Boolean(activeFileId)) &&
+                      selectedGroupObj &&
+                      onApplyTemplateConfig && (
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <span className="text-[10px] text-slate-500">
+                            قالب و سربرگ فعلی صورت‌جلسه حفظ شده است.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onApplyTemplateConfig(
+                                selectedGroupObj.defaultTemplateConfig || DEFAULT_TEMPLATE_CONFIG
+                              )
+                            }
+                            className="text-[10.5px] font-semibold text-blue-700 hover:text-blue-900 whitespace-nowrap"
+                          >
+                            اعمال قالب پیش‌فرض این گروه
+                          </button>
+                        </div>
+                      )}
+                  </div>
+                );
+              })()}
+
+              <p className="text-[10px] text-slate-500 mt-1.5 leading-relaxed">
                 دبیر جلسه دسترسی دعوت اعضا، مدیریت لینک اشتراک‌گذاری، تطابق ایمیل با حضار، انتقال نقش دبیر و بستن نهایی را دارد.
               </p>
             </div>

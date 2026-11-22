@@ -575,7 +575,47 @@ function evaluateSharedMinutesRuleChecks(
     if (typeof cfg.showPageNumber !== 'boolean') failedChecks.push('cfg_showPageNumber');
     if (!Array.isArray(cfg.sections) || cfg.sections.length > 12)
       failedChecks.push('cfg_sections');
+    const smf = cfg.showMetaFields as Record<string, unknown> | undefined;
+    const ALLOWED_SMF = new Set(['number', 'date', 'time', 'location', 'attachment']);
+    if (!smf || typeof smf !== 'object') {
+      failedChecks.push('cfg_showMetaFields_missing');
+    } else {
+      const extraSmf = Object.keys(smf).filter((k) => !ALLOWED_SMF.has(k));
+      if (extraSmf.length > 0) failedChecks.push(`cfg_smf_extra:${extraSmf.join(',')}`);
+    }
   }
+
+  if (
+    Array.isArray(merged.participantEmails) &&
+    merged.participantEmails.length > 0 &&
+    typeof merged.participantEmails[0] !== 'string'
+  ) {
+    failedChecks.push('participantEmails_el0');
+  }
+  if (
+    Array.isArray(merged.participants) &&
+    merged.participants.length > 0 &&
+    (!merged.participants[0] || typeof merged.participants[0] !== 'object')
+  ) {
+    failedChecks.push('participants_el0');
+  }
+  if (
+    Array.isArray(merged.commenterEmails) &&
+    merged.commenterEmails.length > 0 &&
+    typeof merged.commenterEmails[0] !== 'string'
+  ) {
+    failedChecks.push('commenterEmails_el0');
+  }
+  if (
+    Array.isArray(merged.editorEmails) &&
+    merged.editorEmails.length > 0 &&
+    typeof merged.editorEmails[0] !== 'string'
+  ) {
+    failedChecks.push('editorEmails_el0');
+  }
+
+  const rawCfg = rawPrev.templateConfig as { logoDataUrl?: unknown } | undefined;
+  const rawLogoLen = typeof rawCfg?.logoDataUrl === 'string' ? rawCfg.logoDataUrl.length : 0;
 
   return {
     hasRawPrev: true,
@@ -585,6 +625,9 @@ function evaluateSharedMinutesRuleChecks(
     rawHasCreatedAt: 'createdAt' in rawPrev,
     rawHasSecField: 'secretaryEmail' in rawPrev,
     rawDocIdMatches: rawPrev.id === minutesId,
+    rawLogoLen,
+    rawLastInviteLen:
+      typeof rawPrev.lastJoinedInviteToken === 'string' ? rawPrev.lastJoinedInviteToken.length : -1,
   };
 }
 
@@ -861,6 +904,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [hasPendingSync, setHasPendingSync] = useState<boolean>(false);
   const pendingWritesCountRef = useRef(0);
   const recentlyFetchedSharedRef = useRef<Map<string, SavedMinutesFile>>(new Map());
+  const invitePreviewCacheRef = useRef<
+    Map<
+      string,
+      {
+        invData: Record<string, unknown>;
+        alreadyReadableDoc: Record<string, unknown> | null;
+        fetchedAt: number;
+      }
+    >
+  >(new Map());
 
   const upsertSharedFileLocal = (file: SavedMinutesFile) => {
     recentlyFetchedSharedRef.current.set(file.id, file);
@@ -1303,11 +1356,19 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       unsubShared = onSnapshot(
         sharedQuery,
         (snapshot) => {
-          const list: SavedMinutesFile[] = snapshot.docs.map((docSnap) =>
-            mapSharedMinutesDoc(docSnap.id, docSnap.data())
-          );
+          const isFromCache = snapshot.metadata.fromCache;
+          const list: SavedMinutesFile[] = snapshot.docs.map((docSnap) => {
+            const mapped = mapSharedMinutesDoc(docSnap.id, docSnap.data());
+            if (isFromCache) {
+              const fresher = recentlyFetchedSharedRef.current.get(docSnap.id);
+              if (fresher && fresher.updatedAtMs >= mapped.updatedAtMs) {
+                return fresher;
+              }
+            }
+            return mapped;
+          });
           const serverIds = new Set(list.map((item) => item.id));
-          if (!snapshot.metadata.fromCache) {
+          if (!isFromCache) {
             for (const key of Array.from(recentlyFetchedSharedRef.current.keys())) {
               if (serverIds.has(key)) {
                 recentlyFetchedSharedRef.current.delete(key);
@@ -1461,12 +1522,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       (error) => {
         commentsDone = true;
         maybeStopLoading();
-        setAuthError(formatFirebaseUserMessage(error));
-        handleFirestoreError(
-          error,
-          OperationType.LIST,
-          `minutes/${activeCollabMinutesId}/comments`
-        );
+        console.warn('Could not subscribe to minutes comments:', error);
+        if (!isPermissionDeniedError(error)) {
+          setAuthError(formatFirebaseUserMessage(error));
+        }
       }
     );
 
@@ -1503,12 +1562,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       (error) => {
         approvalsDone = true;
         maybeStopLoading();
-        setAuthError(formatFirebaseUserMessage(error));
-        handleFirestoreError(
-          error,
-          OperationType.LIST,
-          `minutes/${activeCollabMinutesId}/approvals`
-        );
+        console.warn('Could not subscribe to minutes approvals:', error);
+        if (!isPermissionDeniedError(error)) {
+          setAuthError(formatFirebaseUserMessage(error));
+        }
       }
     );
 
@@ -2086,10 +2143,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const activeSecEmailForLive = liveState.secretaryEmail;
       const activeSecNameForLive = liveState.secretaryName || liveState.creatorName;
+      const hasExplicitSecField = Boolean(
+        liveState.rawDoc && typeof liveState.rawDoc.secretaryEmail === 'string'
+      );
       const isSecretary = Boolean(
-        activeSecEmailForLive &&
-          activeSecEmailForLive === userEmail &&
-          liveState.participantEmails.includes(userEmail)
+        liveState.participantEmails.includes(userEmail) &&
+          ((activeSecEmailForLive && activeSecEmailForLive === userEmail) ||
+            (!hasExplicitSecField && liveState.creatorUid === uid))
       );
       const isInvitedEditor =
         !isSecretary &&
@@ -2188,6 +2248,19 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             'saveMinutesFile:editor'
           );
 
+          upsertSharedFileLocal({
+            ...existingShared,
+            fileName: editorUpdateFields.fileName,
+            title: editorUpdateFields.title,
+            organizationName: editorUpdateFields.organizationName,
+            meetingDate: editorUpdateFields.meetingDate,
+            lastExportedAt: editorUpdateFields.lastExportedAt,
+            minutesData: editorUpdateFields.minutesData,
+            templateConfig: editorUpdateFields.templateConfig,
+            updatedAtMs: Date.now(),
+            updatedAtLabel: formatPersianDateTime(Date.now()),
+          });
+
           if (changeDescriptions.length > 0) {
             await appendMinutesChangeLog({
               minutesId: fileId,
@@ -2220,9 +2293,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       // Action 1a: Secretary full edit (preserves active editors/commenters still present in participantEmails)
       const syncedSecretaryMembers = sanitizeGroupMembersList(
         participants,
-        activeSecEmailForLive
-          ? [{ email: activeSecEmailForLive, name: activeSecNameForLive }]
-          : [],
+        [
+          ...(activeSecEmailForLive
+            ? [{ email: activeSecEmailForLive, name: activeSecNameForLive }]
+            : []),
+          { email: userEmail, name: myName },
+        ],
         BLUEPRINT_LIMITS.PARTICIPANTS_MAX
       );
       const nextEditorEmails = liveState.editorEmails.filter(
@@ -2338,6 +2414,31 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           'saveMinutesFile:secretary'
         );
 
+        // Reflect updated group/members/content immediately in local state without waiting for snapshot lag
+        upsertSharedFileLocal({
+          ...existingShared,
+          fileName: updateFields.fileName,
+          title: updateFields.title,
+          organizationName: updateFields.organizationName,
+          meetingDate: updateFields.meetingDate,
+          lastExportedAt: updateFields.lastExportedAt,
+          groupId: updateFields.groupId,
+          groupName: updateFields.groupName,
+          secretaryEmail: updateFields.secretaryEmail,
+          secretaryName: updateFields.secretaryName,
+          chairpersonEmail: updateFields.chairpersonEmail,
+          chairpersonName: updateFields.chairpersonName,
+          participantEmails: updateFields.participantEmails,
+          participants: updateFields.participants,
+          commenterEmails: updateFields.commenterEmails,
+          editorEmails: updateFields.editorEmails,
+          allowLinkInvites: updateFields.allowLinkInvites,
+          minutesData: updateFields.minutesData,
+          templateConfig: updateFields.templateConfig,
+          updatedAtMs: Date.now(),
+          updatedAtLabel: formatPersianDateTime(Date.now()),
+        });
+
         // Log every non-template change (content, members, attendance, names, etc.)
         if (changeDescriptions.length > 0) {
           await appendMinutesChangeLog({
@@ -2426,6 +2527,55 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           OperationType.CREATE,
           docPath
         );
+        const nowMs = Date.now();
+        upsertSharedFileLocal({
+          id: fileId,
+          source: 'shared',
+          ownerId: uid,
+          fileName: createBasePayload.fileName,
+          title: createBasePayload.title,
+          organizationName: createBasePayload.organizationName,
+          meetingDate: createBasePayload.meetingDate,
+          lastExportedAt: createBasePayload.lastExportedAt,
+          status: 'open',
+          groupId: createBasePayload.groupId,
+          groupName: createBasePayload.groupName,
+          creatorUid: uid,
+          creatorEmail: userEmail,
+          creatorName: myName,
+          secretaryEmail: userEmail,
+          secretaryName: myName,
+          chairpersonEmail: resolvedChairEmail,
+          chairpersonName: resolvedChairName,
+          participantEmails: createBasePayload.participantEmails,
+          participants: createBasePayload.participants,
+          commenterEmails: [],
+          hasExplicitCommenterEmails: true,
+          editorEmails: [],
+          allowLinkInvites: true,
+          minutesData: createBasePayload.minutesData,
+          templateConfig: createBasePayload.templateConfig,
+          createdAtMs: nowMs,
+          createdAtLabel,
+          updatedAtMs: nowMs,
+          updatedAtLabel: formatPersianDateTime(nowMs),
+          closedAtMs: null,
+          closedAtLabel: '',
+          closedByUid: '',
+          closedByEmail: '',
+          closedByName: '',
+        });
+
+        // If migrated from a legacy personal file (e.g. user assigned a group to an older personal minutes),
+        // remove the superseded personal copy so no duplicate appears in the saved files list.
+        if (existingPersonal) {
+          try {
+            await deleteDoc(doc(db, 'users', uid, 'minutesFiles', existingPersonal.id));
+          } catch (cleanupErr) {
+            console.warn('Could not clean up migrated legacy personal minutes:', cleanupErr);
+          }
+        }
+
         await appendMinutesChangeLog({
           minutesId: fileId,
           actionType: 'created',
@@ -3008,19 +3158,24 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let alreadyConfirmedAttendee = false;
     let isClosed = false;
     let allowLinkInvites = true;
+    let alreadyReadableDoc: Record<string, unknown> | null = null;
 
     try {
       const existingSnap = await getFreshDoc(doc(db, 'minutes', minutesId));
       if (existingSnap.exists()) {
         const d = existingSnap.data();
+        alreadyReadableDoc = d as Record<string, unknown>;
         alreadyMember = true;
         isClosed = d.status === 'closed';
         allowLinkInvites = d.allowLinkInvites !== false;
-        const activeSecEmail =
-          typeof d.secretaryEmail === 'string'
-            ? normalizeEmail(d.secretaryEmail)
-            : normalizeEmail(d.creatorEmail);
-        alreadySecretary = Boolean(activeSecEmail && activeSecEmail === userEmail);
+        const hasSecField = typeof d.secretaryEmail === 'string';
+        const activeSecEmail = hasSecField
+          ? normalizeEmail(d.secretaryEmail)
+          : normalizeEmail(d.creatorEmail);
+        alreadySecretary = Boolean(
+          (activeSecEmail && activeSecEmail === userEmail) ||
+            (!hasSecField && d.creatorUid === user.uid)
+        );
         const liveMinutes = sanitizeMinutesDataForFirestore(d.minutesData as MeetingMinutesData);
         const linked = findLinkedAttendeeForEmail(liveMinutes.attendees, userEmail);
         alreadyConfirmedAttendee = Boolean(linked && linked.attendanceConfirmed !== false);
@@ -3028,6 +3183,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch {
       // Expected for first-time joiners who are not yet participants
     }
+
+    invitePreviewCacheRef.current.set(cleanToken, {
+      invData: invData as Record<string, unknown>,
+      alreadyReadableDoc,
+      fetchedAt: Date.now(),
+    });
 
     return {
       token: cleanToken,
@@ -3056,28 +3217,37 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       throw new Error('لینک دعوت نامعتبر است.');
     }
 
-    const inviteRef = doc(db, 'minutesInvites', cleanToken);
-    let inviteSnap;
-    try {
-      inviteSnap = await getFreshDoc(inviteRef);
-    } catch (err) {
-      if (isPermissionDeniedError(err)) {
-        console.error(
-          'InviteAcceptDiagnostic:',
-          JSON.stringify({ stage: 'accept_invite_get', tokenLen: cleanToken.length })
-        );
-        throw new Error(
-          'امکان دریافت اطلاعات لینک دعوت وجود ندارد. لطفاً دوباره با حساب گوگل خود وارد شوید.'
-        );
+    const cachedPreview = invitePreviewCacheRef.current.get(cleanToken);
+    const hasFreshCache = Boolean(cachedPreview && Date.now() - cachedPreview.fetchedAt < 60_000);
+    invitePreviewCacheRef.current.delete(cleanToken);
+
+    let invData: Record<string, unknown>;
+    if (hasFreshCache && cachedPreview) {
+      invData = cachedPreview.invData;
+    } else {
+      const inviteRef = doc(db, 'minutesInvites', cleanToken);
+      let inviteSnap;
+      try {
+        inviteSnap = await getFreshDoc(inviteRef);
+      } catch (err) {
+        if (isPermissionDeniedError(err)) {
+          console.error(
+            'InviteAcceptDiagnostic:',
+            JSON.stringify({ stage: 'accept_invite_get', tokenLen: cleanToken.length })
+          );
+          throw new Error(
+            'امکان دریافت اطلاعات لینک دعوت وجود ندارد. لطفاً دوباره با حساب گوگل خود وارد شوید.'
+          );
+        }
+        handleFirestoreError(err, OperationType.GET, `minutesInvites/${cleanToken}`);
       }
-      handleFirestoreError(err, OperationType.GET, `minutesInvites/${cleanToken}`);
+
+      if (!inviteSnap || !inviteSnap.exists()) {
+        throw new Error('این لینک دعوت یافت نشد یا توسط دبیر جلسه لغو شده است.');
+      }
+      invData = inviteSnap.data() as Record<string, unknown>;
     }
 
-    if (!inviteSnap || !inviteSnap.exists()) {
-      throw new Error('این لینک دعوت یافت نشد یا توسط دبیر جلسه لغو شده است.');
-    }
-
-    const invData = inviteSnap.data();
     if (invData.active === false) {
       throw new Error('این لینک دعوت توسط دبیر جلسه غیرفعال شده است.');
     }
@@ -3113,26 +3283,33 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       attendanceConfirmed: true,
     });
 
-    // First check if the signed-in user already has read access to this minutes
+    // Check if the signed-in user already has read access to this minutes (reuse fresh preview read if available)
     let alreadyReadableDoc: Record<string, unknown> | null = null;
-    try {
-      const existingSnap = await getFreshDoc(minutesRef);
-      if (existingSnap.exists()) {
-        alreadyReadableDoc = existingSnap.data();
+    if (hasFreshCache && cachedPreview) {
+      alreadyReadableDoc = cachedPreview.alreadyReadableDoc;
+    } else {
+      try {
+        const existingSnap = await getFreshDoc(minutesRef);
+        if (existingSnap.exists()) {
+          alreadyReadableDoc = existingSnap.data() as Record<string, unknown>;
+        }
+      } catch {
+        // Permission denied expected when user is not yet a participant
+        alreadyReadableDoc = null;
       }
-    } catch {
-      // Permission denied expected when user is not yet a participant
-      alreadyReadableDoc = null;
     }
 
     if (alreadyReadableDoc) {
-      upsertSharedFileLocal(mapSharedMinutesDoc(minutesId, alreadyReadableDoc));
-      const activeSecEmail =
-        typeof alreadyReadableDoc.secretaryEmail === 'string'
-          ? normalizeEmail(alreadyReadableDoc.secretaryEmail)
-          : normalizeEmail(alreadyReadableDoc.creatorEmail);
-      const isSec = Boolean(activeSecEmail && activeSecEmail === userEmail);
+      const hasSecField = typeof alreadyReadableDoc.secretaryEmail === 'string';
+      const activeSecEmail = hasSecField
+        ? normalizeEmail(alreadyReadableDoc.secretaryEmail)
+        : normalizeEmail(alreadyReadableDoc.creatorEmail);
+      const isSec = Boolean(
+        (activeSecEmail && activeSecEmail === userEmail) ||
+          (!hasSecField && alreadyReadableDoc.creatorUid === user.uid)
+      );
       if (isSec) {
+        upsertSharedFileLocal(mapSharedMinutesDoc(minutesId, alreadyReadableDoc));
         return {
           minutesId,
           role,
@@ -3147,6 +3324,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       if (alreadyReadableDoc.status === 'closed') {
+        upsertSharedFileLocal(mapSharedMinutesDoc(minutesId, alreadyReadableDoc));
         return {
           minutesId,
           role,
@@ -3161,10 +3339,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const existingEditors = Array.isArray(alreadyReadableDoc.editorEmails)
-        ? (alreadyReadableDoc.editorEmails as unknown[]).map((em) => normalizeEmail(em))
+        ? (alreadyReadableDoc.editorEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
         : [];
       const existingCommenters = Array.isArray(alreadyReadableDoc.commenterEmails)
-        ? (alreadyReadableDoc.commenterEmails as unknown[]).map((em) => normalizeEmail(em))
+        ? (alreadyReadableDoc.commenterEmails as unknown[]).map((em) => normalizeEmail(em)).filter(Boolean)
         : [];
       const isAlreadyEditor = existingEditors.includes(userEmail);
       const isAlreadyCommenter = existingCommenters.includes(userEmail);
@@ -3174,39 +3352,42 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       );
       const existingLinkedAtt = findLinkedAttendeeForEmail(liveMinutes.attendees, userEmail);
 
-      const needsEditorUpgrade = role === 'editor' && !isAlreadyEditor;
-      const needsCommenterUpgrade = role === 'commenter' && !isAlreadyEditor && !isAlreadyCommenter;
-      const needsAppendAttendee = wantAttendee && !existingLinkedAtt;
+      const linkInvitesAllowedOnDoc = alreadyReadableDoc.allowLinkInvites !== false;
+      const needsEditorUpgrade = linkInvitesAllowedOnDoc && role === 'editor' && !isAlreadyEditor;
+      const needsCommenterUpgrade =
+        linkInvitesAllowedOnDoc && role === 'commenter' && !isAlreadyEditor && !isAlreadyCommenter;
+      const needsAppendAttendee = linkInvitesAllowedOnDoc && wantAttendee && !existingLinkedAtt;
       const needsConfirmExistingAttendee =
         wantAttendee && Boolean(existingLinkedAtt && existingLinkedAtt.attendanceConfirmed === false);
 
       let joinedAsAttendee = Boolean(existingLinkedAtt && existingLinkedAtt.attendanceConfirmed !== false);
+      const selfAttendeeEntry = needsAppendAttendee ? buildSelfAttendeeEntry() : null;
 
       if (needsEditorUpgrade || needsCommenterUpgrade || needsAppendAttendee) {
         const upgradePayload: Record<string, unknown> = {
           lastJoinedInviteToken: cleanToken,
           updatedAt: serverTimestamp(),
         };
-        if (role === 'editor' && !isAlreadyEditor) {
+        if (needsEditorUpgrade) {
           upgradePayload.editorEmails = arrayUnion(userEmail);
-        } else if (role === 'commenter' && !isAlreadyEditor && !isAlreadyCommenter) {
+        } else if (needsCommenterUpgrade) {
           upgradePayload.commenterEmails = arrayUnion(userEmail);
         }
-        if (needsAppendAttendee) {
-          upgradePayload['minutesData.attendees'] = arrayUnion(buildSelfAttendeeEntry());
+        if (selfAttendeeEntry) {
+          upgradePayload['minutesData.attendees'] = arrayUnion(selfAttendeeEntry);
         }
         try {
           await commitOfflineAwareWrite(
             updateDoc(minutesRef, upgradePayload),
             OperationType.UPDATE,
-            `minutes/${minutesId}`
+            `minutes/${minutesId}`,
+            'acceptMinutesInvite:upgrade'
           );
           if (needsAppendAttendee) {
             joinedAsAttendee = true;
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : '';
-          if (msg.includes('permission-denied') || msg.includes('Missing or insufficient')) {
+          if (isPermissionDeniedError(err)) {
             console.error(
               'InviteAcceptDiagnostic:',
               JSON.stringify({
@@ -3218,6 +3399,26 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 needsCommenterUpgrade,
                 needsAppendAttendee,
                 alreadyMember: true,
+                allowLinkInvites: alreadyReadableDoc.allowLinkInvites,
+                status: alreadyReadableDoc.status,
+                hasEditorEmails: 'editorEmails' in alreadyReadableDoc,
+                editorEmailsIsArray: Array.isArray(alreadyReadableDoc.editorEmails),
+                hasCommenterEmails: 'commenterEmails' in alreadyReadableDoc,
+                commenterEmailsIsArray: Array.isArray(alreadyReadableDoc.commenterEmails),
+                ruleCheck: evaluateSharedMinutesRuleChecks(
+                  alreadyReadableDoc,
+                  {
+                    lastJoinedInviteToken: cleanToken,
+                    ...(needsEditorUpgrade
+                      ? { editorEmails: [...existingEditors, userEmail] }
+                      : {}),
+                    ...(needsCommenterUpgrade
+                      ? { commenterEmails: [...existingCommenters, userEmail] }
+                      : {}),
+                  },
+                  minutesId,
+                  userEmail
+                ),
               })
             );
             throw new Error(
@@ -3246,12 +3447,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               updatedAt: serverTimestamp(),
             }),
             OperationType.UPDATE,
-            `minutes/${minutesId}`
+            `minutes/${minutesId}`,
+            'acceptMinutesInvite:confirmAttendee'
           );
           joinedAsAttendee = true;
         } catch (err) {
-          const msg = err instanceof Error ? err.message : '';
-          if (msg.includes('permission-denied') || msg.includes('Missing or insufficient')) {
+          if (isPermissionDeniedError(err)) {
             console.error(
               'InviteAcceptDiagnostic:',
               JSON.stringify({
@@ -3270,16 +3471,37 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
 
-      if (needsEditorUpgrade || needsCommenterUpgrade || needsAppendAttendee || needsConfirmExistingAttendee) {
-        try {
-          const refreshedSnap = await getFreshDoc(minutesRef);
-          if (refreshedSnap.exists()) {
-            upsertSharedFileLocal(mapSharedMinutesDoc(minutesId, refreshedSnap.data()));
-          }
-        } catch {
-          // Non-fatal: real-time listener will sync shortly
-        }
-      }
+      // Immediately reflect upgraded permissions & attendance in local state
+      const mappedLocal = mapSharedMinutesDoc(minutesId, alreadyReadableDoc);
+      const updatedLocal: SavedMinutesFile = {
+        ...mappedLocal,
+        editorEmails: needsEditorUpgrade
+          ? Array.from(new Set([...(mappedLocal.editorEmails || []), userEmail]))
+          : mappedLocal.editorEmails || [],
+        commenterEmails: needsCommenterUpgrade
+          ? Array.from(new Set([...(mappedLocal.commenterEmails || []), userEmail]))
+          : mappedLocal.commenterEmails || [],
+        minutesData: selfAttendeeEntry
+          ? {
+              ...mappedLocal.minutesData,
+              attendees: [...mappedLocal.minutesData.attendees, selfAttendeeEntry],
+            }
+          : needsConfirmExistingAttendee
+            ? {
+                ...mappedLocal.minutesData,
+                attendees: mappedLocal.minutesData.attendees.map((att) =>
+                  normalizeEmail(att.email || '') === userEmail
+                    ? { ...att, attendanceConfirmed: true }
+                    : att
+                ),
+              }
+            : mappedLocal.minutesData,
+        updatedAtMs:
+          needsEditorUpgrade || needsCommenterUpgrade || needsAppendAttendee || needsConfirmExistingAttendee
+            ? Date.now()
+            : mappedLocal.updatedAtMs,
+      };
+      upsertSharedFileLocal(updatedLocal);
 
       return {
         minutesId,
@@ -3314,15 +3536,18 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       await commitOfflineAwareWrite(
         updateDoc(minutesRef, joinPayload),
         OperationType.UPDATE,
-        `minutes/${minutesId}`
+        `minutes/${minutesId}`,
+        'acceptMinutesInvite:join'
       );
       try {
         const joinedSnap = await getFreshDoc(minutesRef);
         if (joinedSnap.exists()) {
-          upsertSharedFileLocal(mapSharedMinutesDoc(minutesId, joinedSnap.data()));
+          upsertSharedFileLocal(
+            mapSharedMinutesDoc(minutesId, joinedSnap.data() as Record<string, unknown>)
+          );
         }
       } catch {
-        // Non-fatal: real-time listener will deliver the newly joined minutes
+        // Non-fatal: real-time listener / pendingOpenFileId fallback will deliver the joined minutes
       }
       return {
         minutesId,
@@ -3336,8 +3561,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         upgradedToCommenter: false,
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('permission-denied') || msg.includes('Missing or insufficient')) {
+      if (isPermissionDeniedError(err)) {
         console.error(
           'InviteAcceptDiagnostic:',
           JSON.stringify({

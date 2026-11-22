@@ -44,22 +44,18 @@ service cloud.firestore {
     }
 
     function currentSecretaryEmail(docData) {
-      return ('secretaryEmail' in docData && docData.secretaryEmail is string)
-        ? docData.secretaryEmail.lower()
-        : (('creatorEmail' in docData && docData.creatorEmail is string) ? docData.creatorEmail.lower() : '');
+      let sec = docData.get('secretaryEmail', '');
+      return (sec is string && sec != '')
+        ? sec.lower()
+        : (docData.get('creatorEmail', '') is string ? docData.get('creatorEmail', '').lower() : '');
     }
 
     function isMinutesSecretary(docData, email) {
-      return (
-          currentSecretaryEmail(docData) != ''
-          && email == currentSecretaryEmail(docData)
-          && email in docData.participantEmails
-        )
-        || (
-          !('secretaryEmail' in docData)
-          && 'creatorUid' in docData
-          && docData.creatorUid == request.auth.uid
-          && email in docData.participantEmails
+      let sec = currentSecretaryEmail(docData);
+      return email in docData.participantEmails
+        && (
+          (sec != '' && email == sec)
+          || (!('secretaryEmail' in docData) && docData.get('creatorUid', '') == request.auth.uid)
         );
     }
 
@@ -69,6 +65,7 @@ service cloud.firestore {
     }
 
     function isValidTemplateConfig(cfg) {
+      let logo = cfg.get('logoDataUrl', null);
       return cfg is map
         && cfg.keys().hasOnly([
           'presetId',
@@ -94,19 +91,20 @@ service cloud.firestore {
           'sections'
         ])
         && cfg.organizationName is string && cfg.organizationName.size() <= 200
-        && (!('logoDataUrl' in cfg) || cfg.logoDataUrl == null || (cfg.logoDataUrl is string && cfg.logoDataUrl.size() <= 350000))
+        && (logo == null || (logo is string && logo.size() <= 350000))
         && (cfg.logoSize is int || cfg.logoSize is float) && cfg.logoSize >= 20 && cfg.logoSize <= 200
         && cfg.showMetaFields is map
         && cfg.showMetaFields.keys().hasOnly(['number', 'date', 'time', 'location', 'attachment'])
         && cfg.accentColor is string && cfg.accentColor.size() <= 20
         && (cfg.fontSizePt is int || cfg.fontSizePt is float) && cfg.fontSizePt >= 8 && cfg.fontSizePt <= 24
-        && (cfg.signatureColumns == 2 || cfg.signatureColumns == 3 || cfg.signatureColumns == 4)
+        && cfg.signatureColumns in [2, 3, 4]
         && cfg.footerText is string && cfg.footerText.size() <= 400
         && cfg.showPageNumber is bool
         && cfg.sections is list && cfg.sections.size() <= 12;
     }
 
     function isValidMinutesData(md) {
+      let sigs = md.get('signatories', []);
       return md is map
         && md.keys().hasOnly([
           'title',
@@ -134,7 +132,7 @@ service cloud.firestore {
         && md.resolutions is list && md.resolutions.size() <= 60
         && md.decisions is list && md.decisions.size() <= 100
         && md.nextMeeting is string && md.nextMeeting.size() <= 4000
-        && (!('signatories' in md) || (md.signatories is list && md.signatories.size() <= 30));
+        && sigs is list && sigs.size() <= 30;
     }
 
     function isValidUserPrivateProfile(data, userId) {
@@ -441,28 +439,22 @@ service cloud.firestore {
         && email in docData.commenterEmails;
     }
 
-    function fieldUnchanged(data, prev, field) {
-      return (!(field in prev) && !(field in data))
-        || ((field in prev) && (field in data) && data[field] == prev[field]);
-    }
-
-    function listUnchanged(data, prev, field) {
-      return fieldUnchanged(data, prev, field);
-    }
-
     function listAddedSelfOnly(data, prev, field, email) {
-      return (field in data)
-        && email in data[field]
+      let prevList = prev.get(field, []);
+      let nextList = data.get(field, null);
+      return nextList is list
+        && email in nextList
+        && nextList.size() <= 60
         && (
-          (!(field in prev) && data[field].size() == 1)
+          ((prevList == null || !(prevList is list)) && nextList.size() == 1)
           || (
-            (field in prev)
+            prevList is list
             && (
-              (email in prev[field] && data[field] == prev[field])
+              (email in prevList && nextList == prevList)
               || (
-                !(email in prev[field])
-                && data[field].size() == prev[field].size() + 1
-                && (prev[field].size() == 0 || data[field].hasAll(prev[field]))
+                !(email in prevList)
+                && nextList.size() == prevList.size() + 1
+                && (prevList.size() == 0 || nextList.hasAll(prevList))
               )
             )
           )
@@ -470,69 +462,174 @@ service cloud.firestore {
     }
 
     function listRemovedSingleOrUnchanged(data, prev, field, targetEmail) {
-      return (!(field in prev) && !(field in data))
+      let prevList = prev.get(field, null);
+      let nextList = data.get(field, null);
+      return (prevList == null && nextList == null)
         || (
-          (field in prev)
-          && (field in data)
+          prevList is list
+          && nextList is list
           && (
-            (!(targetEmail in prev[field]) && data[field] == prev[field])
+            (!(targetEmail in prevList) && nextList == prevList)
             || (
-              targetEmail in prev[field]
-              && !(targetEmail in data[field])
-              && data[field].size() == prev[field].size() - 1
-              && (data[field].size() == 0 || prev[field].hasAll(data[field]))
+              targetEmail in prevList
+              && !(targetEmail in nextList)
+              && nextList.size() == prevList.size() - 1
+              && (nextList.size() == 0 || prevList.hasAll(nextList))
             )
           )
         );
     }
 
     function listSubsetWithout(data, prev, field, excludedEmail) {
-      return (!(field in prev) && !(field in data))
+      let prevList = prev.get(field, null);
+      let nextList = data.get(field, null);
+      return (prevList == null && nextList == null)
         || (
-          (field in prev)
-          && (field in data)
-          && !(excludedEmail in data[field])
-          && data[field].size() <= prev[field].size()
-          && (data[field].size() == 0 || prev[field].hasAll(data[field]))
+          prevList is list
+          && nextList is list
+          && !(excludedEmail in nextList)
+          && nextList.size() <= prevList.size()
+          && (nextList.size() == 0 || prevList.hasAll(nextList))
         );
     }
 
     function listSubsetWithoutTwo(data, prev, field, excludedA, excludedB) {
-      return (!(field in prev) && !(field in data))
+      let prevList = prev.get(field, null);
+      let nextList = data.get(field, null);
+      return (prevList == null && nextList == null)
         || (
-          (field in prev)
-          && (field in data)
-          && !(excludedA in data[field])
-          && !(excludedB in data[field])
-          && data[field].size() <= prev[field].size()
-          && (data[field].size() == 0 || prev[field].hasAll(data[field]))
+          prevList is list
+          && nextList is list
+          && !(excludedA in nextList)
+          && !(excludedB in nextList)
+          && nextList.size() <= prevList.size()
+          && (nextList.size() == 0 || prevList.hasAll(nextList))
         );
     }
 
     function listSubsetOrUnchanged(data, prev, field) {
-      return (!(field in prev) && !(field in data))
+      let prevList = prev.get(field, null);
+      let nextList = data.get(field, null);
+      return (prevList == null && nextList == null)
         || (
-          (field in prev)
-          && (field in data)
-          && data[field].size() <= prev[field].size()
-          && (data[field].size() == 0 || prev[field].hasAll(data[field]))
+          prevList is list
+          && nextList is list
+          && nextList.size() <= prevList.size()
+          && (nextList.size() == 0 || prevList.hasAll(nextList))
         );
     }
 
-    function isValidSharedMinutesBase(data, minutesId, requireId) {
+    function hasOnlySharedMinutesKeys(data) {
       return data.keys().hasOnly([
+        'id',
+        'fileName',
+        'title',
+        'organizationName',
+        'meetingDate',
+        'lastExportedAt',
+        'status',
+        'groupId',
+        'groupName',
+        'creatorUid',
+        'creatorEmail',
+        'creatorName',
+        'secretaryEmail',
+        'secretaryName',
+        'chairpersonEmail',
+        'chairpersonName',
+        'participantEmails',
+        'participants',
+        'commenterEmails',
+        'editorEmails',
+        'allowLinkInvites',
+        'lastJoinedInviteToken',
+        'minutesData',
+        'templateConfig',
+        'createdAtLabel',
+        'createdAt',
+        'updatedAt',
+        'closedAt',
+        'closedAtLabel',
+        'closedByUid',
+        'closedByEmail',
+        'closedByName'
+      ]);
+    }
+
+    function isValidSharedMinutesEditableFields(data, minutesId) {
+      let gid = data.get('groupId', '');
+      let commenters = data.get('commenterEmails', []);
+      let editors = data.get('editorEmails', []);
+      return (!('id' in data) || data.id == minutesId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.title is string && data.title.size() <= 300
+        && data.get('organizationName', '') is string && data.get('organizationName', '').size() <= 200
+        && data.get('meetingDate', '') is string && data.get('meetingDate', '').size() <= 60
+        && data.get('lastExportedAt', '') is string && data.get('lastExportedAt', '').size() <= 60
+        && (gid == '' || isValidId(gid))
+        && data.get('groupName', '') is string && data.get('groupName', '').size() <= 150
+        && data.get('secretaryName', '') is string && data.get('secretaryName', '').size() <= 120
+        && data.get('chairpersonEmail', '') is string && data.get('chairpersonEmail', '').size() <= 254
+        && data.get('chairpersonName', '') is string && data.get('chairpersonName', '').size() <= 120
+        && data.participantEmails is list && data.participantEmails.size() <= 60
+        && data.participants is list && data.participants.size() <= 60
+        && commenters is list && commenters.size() <= 60
+        && editors is list && editors.size() <= 60
+        && data.get('allowLinkInvites', true) is bool;
+    }
+
+    function canReadSharedMinutes(data, email) {
+      return email in data.participantEmails;
+    }
+
+    function canCreateSharedMinutes(data, minutesId, uid, email) {
+      let lastTok = data.get('lastJoinedInviteToken', '');
+      let createdLbl = data.get('createdAtLabel', '');
+      let creatorNm = data.get('creatorName', '');
+      return hasOnlySharedMinutesKeys(data)
+        && 'id' in data && data.id == minutesId
+        && isValidSharedMinutesEditableFields(data, minutesId)
+        && isValidMinutesData(data.minutesData)
+        && isValidTemplateConfig(data.templateConfig)
+        && data.creatorUid == uid
+        && data.creatorEmail == email
+        && creatorNm is string && creatorNm.size() <= 120
+        && data.get('secretaryEmail', email) == email
+        && data.participantEmails.size() >= 1
+        && data.participants.size() >= 1
+        && email in data.participantEmails
+        && data.get('commenterEmails', []).size() == 0
+        && data.get('editorEmails', []).size() == 0
+        && (lastTok == null || lastTok == '')
+        && createdLbl is string && createdLbl.size() <= 60
+        && data.status == 'open'
+        && data.get('closedAt', null) == null
+        && data.get('closedAtLabel', '') in ['', null]
+        && data.get('closedByUid', '') in ['', null]
+        && data.get('closedByEmail', '') in ['', null]
+        && data.get('closedByName', '') in ['', null]
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isGroupOwner(groupData, uid) {
+      return groupData.ownerId == uid;
+    }
+
+    function canSecretaryEditOpenMinutes(data, prev, changed, minutesId, email, isSec) {
+      let secEmail = data.get('secretaryEmail', email);
+      return isSec
+        && prev.status == 'open'
+        && data.status == 'open'
+        && changed.hasOnly([
           'id',
           'fileName',
           'title',
           'organizationName',
           'meetingDate',
           'lastExportedAt',
-          'status',
           'groupId',
           'groupName',
-          'creatorUid',
-          'creatorEmail',
-          'creatorName',
           'secretaryEmail',
           'secretaryName',
           'chairpersonEmail',
@@ -542,197 +639,118 @@ service cloud.firestore {
           'commenterEmails',
           'editorEmails',
           'allowLinkInvites',
-          'lastJoinedInviteToken',
           'minutesData',
           'templateConfig',
-          'createdAtLabel',
-          'createdAt',
-          'updatedAt',
+          'updatedAt'
+        ])
+        && (!('id' in prev) || data.id == prev.id)
+        && email in data.participantEmails
+        && secEmail is string && secEmail.lower() == email
+        && isValidSharedMinutesEditableFields(data, minutesId)
+        && (!changed.hasAny(['minutesData']) || isValidMinutesData(data.minutesData))
+        && (!changed.hasAny(['templateConfig']) || isValidTemplateConfig(data.templateConfig));
+    }
+
+    function canEditorEditOpenMinutes(data, prev, changed, email) {
+      return prev.status == 'open'
+        && data.status == 'open'
+        && isEditorParticipant(prev, email)
+        && changed.hasOnly([
+          'fileName',
+          'title',
+          'organizationName',
+          'meetingDate',
+          'lastExportedAt',
+          'minutesData',
+          'templateConfig',
+          'updatedAt'
+        ])
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.title is string && data.title.size() <= 300
+        && data.get('organizationName', '') is string && data.get('organizationName', '').size() <= 200
+        && data.get('meetingDate', '') is string && data.get('meetingDate', '').size() <= 60
+        && data.get('lastExportedAt', '') is string && data.get('lastExportedAt', '').size() <= 60
+        && (!changed.hasAny(['minutesData']) || isValidMinutesData(data.minutesData))
+        && (!changed.hasAny(['templateConfig']) || isValidTemplateConfig(data.templateConfig));
+    }
+
+    function canSecretaryCloseMinutes(data, prev, changed, uid, email, isSec) {
+      return isSec
+        && prev.status == 'open'
+        && data.status == 'closed'
+        && changed.hasOnly([
+          'status',
           'closedAt',
           'closedAtLabel',
           'closedByUid',
           'closedByEmail',
-          'closedByName'
+          'closedByName',
+          'updatedAt'
         ])
-        && (requireId ? ('id' in data && data.id == minutesId) : (!('id' in data) || data.id == minutesId))
-        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
-        && data.title is string && data.title.size() <= 300
-        && (!('organizationName' in data) || (data.organizationName is string && data.organizationName.size() <= 200))
-        && (!('meetingDate' in data) || (data.meetingDate is string && data.meetingDate.size() <= 60))
-        && (!('lastExportedAt' in data) || (data.lastExportedAt is string && data.lastExportedAt.size() <= 60))
-        && (!('groupId' in data) || data.groupId == '' || isValidId(data.groupId))
-        && (!('groupName' in data) || (data.groupName is string && data.groupName.size() <= 150))
-        && data.creatorUid is string && data.creatorUid.size() <= 128
-        && data.creatorEmail is string && data.creatorEmail.size() <= 254
-        && (!('creatorName' in data) || (data.creatorName is string && data.creatorName.size() <= 120))
-        && (
-          !('secretaryEmail' in data)
-          || (
-            data.secretaryEmail is string
-            && data.secretaryEmail.size() <= 254
-            && (data.secretaryEmail == '' || data.secretaryEmail.size() >= 3)
-          )
-        )
-        && (
-          !('secretaryName' in data)
-          || (data.secretaryName is string && data.secretaryName.size() <= 120)
-        )
-        && (
-          !('chairpersonEmail' in data)
-          || (
-            data.chairpersonEmail is string
-            && data.chairpersonEmail.size() <= 254
-            && (data.chairpersonEmail == '' || data.chairpersonEmail.size() >= 3)
-          )
-        )
-        && (!('chairpersonName' in data) || (data.chairpersonName is string && data.chairpersonName.size() <= 120))
-        && data.participantEmails is list
-        && data.participantEmails.size() <= 60
-        && (data.participantEmails.size() == 0 || data.participantEmails[0] is string)
-        && data.participants is list
-        && data.participants.size() <= 60
-        && (data.participants.size() == 0 || data.participants[0] is map)
-        && (
-          !('commenterEmails' in data)
-          || (
-            data.commenterEmails is list
-            && data.commenterEmails.size() <= 60
-            && (data.commenterEmails.size() == 0 || data.commenterEmails[0] is string)
-          )
-        )
-        && (
-          !('editorEmails' in data)
-          || (
-            data.editorEmails is list
-            && data.editorEmails.size() <= 60
-            && (data.editorEmails.size() == 0 || data.editorEmails[0] is string)
-          )
-        )
-        && (!('allowLinkInvites' in data) || data.allowLinkInvites is bool)
-        && (
-          !('lastJoinedInviteToken' in data)
-          || data.lastJoinedInviteToken == null
-          || (
-            data.lastJoinedInviteToken is string
-            && (data.lastJoinedInviteToken == '' || isValidInviteToken(data.lastJoinedInviteToken))
-          )
-        )
-        && (!('createdAtLabel' in data) || (data.createdAtLabel is string && data.createdAtLabel.size() <= 60))
-        && (!('createdAt' in data) || data.createdAt is timestamp || data.createdAt == request.time)
-        && (data.updatedAt is timestamp || data.updatedAt == request.time)
-        && (
-          (
-            data.status == 'open'
-            && (!('closedAt' in data) || data.closedAt == null)
-            && (!('closedAtLabel' in data) || data.closedAtLabel == '' || data.closedAtLabel == null)
-            && (!('closedByUid' in data) || data.closedByUid == '' || data.closedByUid == null)
-            && (!('closedByEmail' in data) || data.closedByEmail == '' || data.closedByEmail == null)
-            && (!('closedByName' in data) || data.closedByName == '' || data.closedByName == null)
-          )
-          ||
-          (
-            data.status == 'closed'
-            && (data.closedAt is timestamp || data.closedAt == request.time)
-            && data.closedAtLabel is string && data.closedAtLabel.size() <= 60
-            && data.closedByUid is string && data.closedByUid.size() <= 128
-            && data.closedByEmail is string && data.closedByEmail.size() <= 254
-            && data.closedByName is string && data.closedByName.size() <= 120
-          )
-        );
+        && data.closedAt == request.time
+        && data.closedByUid == uid
+        && data.closedByEmail == email
+        && data.closedAtLabel is string && data.closedAtLabel.size() <= 60
+        && data.closedByName is string && data.closedByName.size() <= 120;
     }
 
-    function isValidSharedMinutes(data, minutesId) {
-      return isValidSharedMinutesBase(data, minutesId, true)
-        && isValidMinutesData(data.minutesData)
-        && isValidTemplateConfig(data.templateConfig);
-    }
-
-    function coreMetaUnchanged(data, prev) {
-      return fieldUnchanged(data, prev, 'fileName')
-        && fieldUnchanged(data, prev, 'title')
-        && fieldUnchanged(data, prev, 'organizationName')
-        && fieldUnchanged(data, prev, 'meetingDate')
-        && fieldUnchanged(data, prev, 'lastExportedAt')
-        && fieldUnchanged(data, prev, 'groupId')
-        && fieldUnchanged(data, prev, 'groupName')
-        && fieldUnchanged(data, prev, 'chairpersonEmail')
-        && fieldUnchanged(data, prev, 'chairpersonName');
-    }
-
-    function closedFieldsUnchanged(data, prev) {
-      return fieldUnchanged(data, prev, 'closedAt')
-        && fieldUnchanged(data, prev, 'closedAtLabel')
-        && fieldUnchanged(data, prev, 'closedByUid')
-        && fieldUnchanged(data, prev, 'closedByEmail')
-        && fieldUnchanged(data, prev, 'closedByName');
-    }
-
-    function secretaryAndLinkFieldsUnchanged(data, prev) {
-      return fieldUnchanged(data, prev, 'secretaryEmail')
-        && fieldUnchanged(data, prev, 'secretaryName')
-        && fieldUnchanged(data, prev, 'allowLinkInvites')
-        && fieldUnchanged(data, prev, 'lastJoinedInviteToken');
-    }
-
-    function membershipFieldsUnchanged(data, prev) {
-      return fieldUnchanged(data, prev, 'participantEmails')
-        && fieldUnchanged(data, prev, 'participants')
-        && fieldUnchanged(data, prev, 'commenterEmails')
-        && fieldUnchanged(data, prev, 'editorEmails');
-    }
-
-    function minutesDataNonAttendeeSignatoryFieldsUnchanged(md, prevMd) {
-      return fieldUnchanged(md, prevMd, 'title')
-        && fieldUnchanged(md, prevMd, 'documentNumber')
-        && fieldUnchanged(md, prevMd, 'date')
-        && fieldUnchanged(md, prevMd, 'startTime')
-        && fieldUnchanged(md, prevMd, 'endTime')
-        && fieldUnchanged(md, prevMd, 'location')
-        && fieldUnchanged(md, prevMd, 'attachment')
-        && fieldUnchanged(md, prevMd, 'chairperson')
-        && fieldUnchanged(md, prevMd, 'secretary')
-        && fieldUnchanged(md, prevMd, 'agendaItems')
-        && fieldUnchanged(md, prevMd, 'summary')
-        && fieldUnchanged(md, prevMd, 'resolutions')
-        && fieldUnchanged(md, prevMd, 'decisions')
-        && fieldUnchanged(md, prevMd, 'nextMeeting');
-    }
-
-    function minutesDataNonAttendeeFieldsUnchanged(md, prevMd) {
-      return minutesDataNonAttendeeSignatoryFieldsUnchanged(md, prevMd)
-        && fieldUnchanged(md, prevMd, 'signatories');
-    }
-
-    function canReadSharedMinutes(data, email) {
-      return email in data.participantEmails;
-    }
-
-    function canCreateSharedMinutes(data, minutesId, uid, email) {
-      return isValidSharedMinutes(data, minutesId)
-        && data.creatorUid == uid
-        && data.creatorEmail == email
-        && (!('secretaryEmail' in data) || data.secretaryEmail == email)
-        && data.participantEmails.size() >= 1
-        && data.participants.size() >= 1
-        && email in data.participantEmails
-        && (!('commenterEmails' in data) || data.commenterEmails.size() == 0)
-        && (!('editorEmails' in data) || data.editorEmails.size() == 0)
-        && (!('allowLinkInvites' in data) || data.allowLinkInvites is bool)
-        && (!('lastJoinedInviteToken' in data) || data.lastJoinedInviteToken == '')
+    function canGroupOwnerSyncMembers(data, prev, changed, uid) {
+      let gid = prev.get('groupId', '');
+      let sec = currentSecretaryEmail(prev);
+      return prev.status == 'open'
         && data.status == 'open'
-        && data.createdAt == request.time
-        && data.updatedAt == request.time;
+        && gid != ''
+        && changed.hasOnly([
+          'participantEmails',
+          'participants',
+          'commenterEmails',
+          'editorEmails',
+          'updatedAt'
+        ])
+        && data.participantEmails is list && data.participantEmails.size() <= 60
+        && data.participants is list && data.participants.size() <= 60
+        && (sec == '' || sec in data.participantEmails)
+        && listSubsetOrUnchanged(data, prev, 'commenterEmails')
+        && listSubsetOrUnchanged(data, prev, 'editorEmails')
+        && exists(/databases/$(database)/documents/groups/$(gid))
+        && isGroupOwner(get(/databases/$(database)/documents/groups/$(gid)).data, uid);
     }
 
-    function isGroupOwner(groupData, uid) {
-      return groupData.ownerId == uid;
+    function canSelfRemoveParticipantOnly(data, prev, changed, email, isSec) {
+      return !isSec
+        && email in prev.participantEmails
+        && !(email in data.participantEmails)
+        && changed.hasOnly([
+          'participantEmails',
+          'participants',
+          'commenterEmails',
+          'editorEmails',
+          'updatedAt'
+        ])
+        && data.participantEmails is list
+        && data.participantEmails.size() == prev.participantEmails.size() - 1
+        && (data.participantEmails.size() == 0 || prev.participantEmails.hasAll(data.participantEmails))
+        && data.participants is list
+        && (data.participants.size() == 0 || prev.participants.hasAll(data.participants))
+        && (
+          data.participants.size() >= prev.participants.size() - 1
+          || data.participants.size() >= data.participantEmails.size()
+        )
+        && data.participants.size() <= prev.participants.size()
+        && listSubsetWithout(data, prev, 'commenterEmails', email)
+        && listSubsetWithout(data, prev, 'editorEmails', email);
     }
 
-    function canJoinViaInviteData(data, prev, minutesId, email, invite) {
-      return data.status == 'open'
-        && (!('allowLinkInvites' in prev) || prev.allowLinkInvites == true)
+    function canJoinViaInviteData(data, prev, changed, minutesId, email, invite) {
+      let attChanged = changed.hasAny(['minutesData']);
+      let prevAtt = prev.minutesData.get('attendees', []);
+      let nextAtt = data.minutesData.get('attendees', []);
+      let lastAtt = (nextAtt is list && nextAtt.size() > 0) ? nextAtt[nextAtt.size() - 1] : null;
+      return prev.get('allowLinkInvites', true) == true
         && invite.active == true
         && invite.minutesId == minutesId
+        && data.participantEmails is list && data.participantEmails.size() <= 60
+        && data.participants is list && data.participants.size() <= 60
         && (
           // First-time join (or rejoin after leaving): adds ONLY self to participantEmails & participants
           (
@@ -741,7 +759,8 @@ service cloud.firestore {
             && data.participantEmails.size() == prev.participantEmails.size() + 1
             && (prev.participantEmails.size() == 0 || data.participantEmails.hasAll(prev.participantEmails))
             && (
-              (
+              data.participants == prev.participants
+              || (
                 data.participants.size() == prev.participants.size() + 1
                 && (prev.participants.size() == 0 || data.participants.hasAll(prev.participants))
                 && data.participants[data.participants.size() - 1] is map
@@ -750,114 +769,125 @@ service cloud.firestore {
                 && data.participants[data.participants.size() - 1].name is string
                 && data.participants[data.participants.size() - 1].name.size() <= 120
               )
-              || data.participants == prev.participants
             )
           )
           ||
           // Already a participant (e.g., role upgrade or attendee confirmation): membership list unchanged
           (
             email in prev.participantEmails
-            && data.participantEmails == prev.participantEmails
-            && data.participants == prev.participants
+            && !changed.hasAny(['participantEmails', 'participants'])
           )
         )
         && (
           // Viewer invite MUST NOT mutate commenterEmails or editorEmails
           (
             invite.role == 'viewer'
-            && listUnchanged(data, prev, 'commenterEmails')
-            && listUnchanged(data, prev, 'editorEmails')
+            && !changed.hasAny(['commenterEmails', 'editorEmails'])
           )
           ||
           // Commenter invite adds ONLY self to commenterEmails (or preserves existing editor role) and MUST NOT mutate editorEmails
           (
             invite.role == 'commenter'
-            && listUnchanged(data, prev, 'editorEmails')
+            && !changed.hasAny(['editorEmails'])
             && (
               listAddedSelfOnly(data, prev, 'commenterEmails', email)
-              || (isEditorParticipant(prev, email) && listUnchanged(data, prev, 'commenterEmails'))
+              || (isEditorParticipant(prev, email) && !changed.hasAny(['commenterEmails']))
             )
           )
           ||
-          // Editor invite adds ONLY self to editorEmails and MUST NOT mutate commenterEmails
+          // Editor invite adds ONLY self to editorEmails and does not escalate commenterEmails
           (
             invite.role == 'editor'
-            && listUnchanged(data, prev, 'commenterEmails')
+            && (
+              !changed.hasAny(['commenterEmails'])
+              || listRemovedSingleOrUnchanged(data, prev, 'commenterEmails', email)
+            )
             && listAddedSelfOnly(data, prev, 'editorEmails', email)
           )
         )
         && (
-          // User declined attendee role OR invite does not grant attendee status: minutesData strictly unchanged
-          data.minutesData == prev.minutesData
-          ||
-          // Invite explicitly has isAttendee == true and user accepted: append ONLY self as confirmed present attendee
-          (
-            ('isAttendee' in invite)
-            && invite.isAttendee == true
-            && minutesDataNonAttendeeFieldsUnchanged(data.minutesData, prev.minutesData)
+          !attChanged
+          || (
+            invite.get('isAttendee', false) == true
+            && isValidMinutesData(data.minutesData)
+            && data.minutesData.diff(prev.minutesData).affectedKeys().hasOnly(['attendees'])
+            && nextAtt is list
             && (
-              (!('attendees' in prev.minutesData) && data.minutesData.attendees.size() == 1)
+              (!(prevAtt is list) && nextAtt.size() == 1)
               || (
-                ('attendees' in prev.minutesData)
-                && data.minutesData.attendees.size() == prev.minutesData.attendees.size() + 1
-                && (prev.minutesData.attendees.size() == 0 || data.minutesData.attendees.hasAll(prev.minutesData.attendees))
+                prevAtt is list
+                && nextAtt.size() == prevAtt.size() + 1
+                && (prevAtt.size() == 0 || nextAtt.hasAll(prevAtt))
               )
             )
-            && data.minutesData.attendees[data.minutesData.attendees.size() - 1] is map
-            && data.minutesData.attendees[data.minutesData.attendees.size() - 1].email == email
-            && data.minutesData.attendees[data.minutesData.attendees.size() - 1].status == 'present'
-            && data.minutesData.attendees[data.minutesData.attendees.size() - 1].present == true
-            && data.minutesData.attendees[data.minutesData.attendees.size() - 1].attendanceConfirmed == true
+            && lastAtt is map
+            && lastAtt.email == email
+            && lastAtt.status == 'present'
+            && lastAtt.present == true
+            && lastAtt.attendanceConfirmed == true
           )
         );
     }
 
-    function canSelfRemoveParticipantOnly(data, prev, email) {
-      return email in prev.participantEmails
-        && !isMinutesSecretary(prev, email)
-        && data.status == prev.status
-        && !(email in data.participantEmails)
-        && data.participantEmails.size() == prev.participantEmails.size() - 1
-        && (data.participantEmails.size() == 0 || prev.participantEmails.hasAll(data.participantEmails))
-        && (data.participants.size() == 0 || prev.participants.hasAll(data.participants))
-        && (
-          data.participants.size() >= prev.participants.size() - 1
-          || data.participants.size() >= data.participantEmails.size()
-        )
-        && data.participants.size() <= prev.participants.size()
-        && listSubsetWithout(data, prev, 'commenterEmails', email)
-        && listSubsetWithout(data, prev, 'editorEmails', email)
-        && coreMetaUnchanged(data, prev)
-        && secretaryAndLinkFieldsUnchanged(data, prev)
-        && closedFieldsUnchanged(data, prev)
-        && fieldUnchanged(data, prev, 'minutesData')
-        && fieldUnchanged(data, prev, 'templateConfig');
+    function canJoinViaInvite(data, prev, changed, minutesId, email) {
+      let token = data.get('lastJoinedInviteToken', '');
+      return prev.status == 'open'
+        && data.status == 'open'
+        && isValidInviteToken(token)
+        && changed.hasOnly([
+          'participantEmails',
+          'participants',
+          'commenterEmails',
+          'editorEmails',
+          'lastJoinedInviteToken',
+          'minutesData',
+          'updatedAt'
+        ])
+        && exists(/databases/$(database)/documents/minutesInvites/$(token))
+        && canJoinViaInviteData(
+          data,
+          prev,
+          changed,
+          minutesId,
+          email,
+          get(/databases/$(database)/documents/minutesInvites/$(token)).data
+        );
     }
 
-    function canSecretarySelfRemoveWithHandoff(data, prev, email) {
-      return isMinutesSecretary(prev, email)
-        && data.status == prev.status
+    function canSecretarySelfRemoveWithHandoff(data, prev, changed, email, isSec) {
+      let prevEditors = prev.get('editorEmails', []);
+      return isSec
         && !(email in data.participantEmails)
+        && changed.hasOnly([
+          'participantEmails',
+          'participants',
+          'secretaryEmail',
+          'secretaryName',
+          'editorEmails',
+          'commenterEmails',
+          'updatedAt'
+        ])
+        && data.participantEmails is list
         && data.participantEmails.size() == prev.participantEmails.size() - 1
         && (data.participantEmails.size() == 0 || prev.participantEmails.hasAll(data.participantEmails))
+        && data.participants is list
         && (data.participants.size() == 0 || prev.participants.hasAll(data.participants))
         && (
           data.participants.size() >= prev.participants.size() - 1
           || data.participants.size() >= data.participantEmails.size()
         )
         && data.participants.size() <= prev.participants.size()
-        && ('secretaryEmail' in data)
-        && ('secretaryName' in data)
+        && data.secretaryEmail is string && data.secretaryEmail.size() <= 254
+        && data.secretaryName is string && data.secretaryName.size() <= 120
         && (
-          // Case A: An active remaining editor in prev.editorEmails inherits Secretary role (strict non-escalation subset)
+          // Case A: An active remaining editor in prev.editorEmails inherits Secretary role
           (
-            ('editorEmails' in prev)
-            && prev.editorEmails is list
-            && prev.editorEmails.size() > 0
+            prevEditors is list
+            && prevEditors.size() > 0
             && data.secretaryEmail != ''
             && data.secretaryEmail != email
             && data.secretaryEmail in data.participantEmails
-            && data.secretaryEmail in prev.editorEmails
+            && data.secretaryEmail in prevEditors
             && listSubsetWithoutTwo(data, prev, 'editorEmails', email, data.secretaryEmail)
             && listSubsetWithoutTwo(data, prev, 'commenterEmails', email, data.secretaryEmail)
           )
@@ -866,7 +896,7 @@ service cloud.firestore {
           (
             data.participantEmails.size() > 0
             && data.secretaryEmail == data.participantEmails[0]
-            && (!('editorEmails' in data) || data.editorEmails.size() == 0)
+            && data.get('editorEmails', []).size() == 0
             && listSubsetWithoutTwo(data, prev, 'commenterEmails', email, data.secretaryEmail)
           )
           ||
@@ -875,154 +905,75 @@ service cloud.firestore {
             data.participantEmails.size() == 0
             && data.secretaryEmail == ''
             && data.secretaryName == ''
-            && (!('editorEmails' in data) || data.editorEmails.size() == 0)
-            && (!('commenterEmails' in data) || data.commenterEmails.size() == 0)
+            && data.get('editorEmails', []).size() == 0
+            && data.get('commenterEmails', []).size() == 0
           )
-        )
-        && coreMetaUnchanged(data, prev)
-        && fieldUnchanged(data, prev, 'allowLinkInvites')
-        && fieldUnchanged(data, prev, 'lastJoinedInviteToken')
-        && closedFieldsUnchanged(data, prev)
-        && fieldUnchanged(data, prev, 'minutesData')
-        && fieldUnchanged(data, prev, 'templateConfig');
+        );
     }
 
-    function canTransferSecretaryManually(data, prev, email) {
-      return prev.status == 'open'
+    function canTransferSecretaryManually(data, prev, changed, email, isSec) {
+      return isSec
+        && prev.status == 'open'
         && data.status == 'open'
-        && isMinutesSecretary(prev, email)
-        && ('secretaryEmail' in data)
-        && ('secretaryName' in data)
-        && data.secretaryEmail != ''
+        && changed.hasOnly([
+          'secretaryEmail',
+          'secretaryName',
+          'editorEmails',
+          'commenterEmails',
+          'updatedAt'
+        ])
+        && data.secretaryEmail is string
+        && data.secretaryEmail.size() >= 3 && data.secretaryEmail.size() <= 254
         && data.secretaryEmail != email
         && data.secretaryEmail in prev.participantEmails
+        && data.secretaryName is string && data.secretaryName.size() <= 120
         && listSubsetWithout(data, prev, 'editorEmails', data.secretaryEmail)
-        && listSubsetWithout(data, prev, 'commenterEmails', data.secretaryEmail)
-        && coreMetaUnchanged(data, prev)
-        && fieldUnchanged(data, prev, 'participantEmails')
-        && fieldUnchanged(data, prev, 'participants')
-        && fieldUnchanged(data, prev, 'allowLinkInvites')
-        && fieldUnchanged(data, prev, 'lastJoinedInviteToken')
-        && closedFieldsUnchanged(data, prev)
-        && fieldUnchanged(data, prev, 'minutesData')
-        && fieldUnchanged(data, prev, 'templateConfig');
+        && listSubsetWithout(data, prev, 'commenterEmails', data.secretaryEmail);
     }
 
-    function canSelfManageOwnAttendeeEntry(data, prev, email) {
+    function canSelfManageOwnAttendeeEntry(data, prev, changed, email) {
       return prev.status == 'open'
         && data.status == 'open'
         && email in prev.participantEmails
-        && coreMetaUnchanged(data, prev)
-        && secretaryAndLinkFieldsUnchanged(data, prev)
-        && membershipFieldsUnchanged(data, prev)
-        && closedFieldsUnchanged(data, prev)
-        && fieldUnchanged(data, prev, 'templateConfig')
-        && minutesDataNonAttendeeSignatoryFieldsUnchanged(data.minutesData, prev.minutesData)
+        && changed.hasOnly(['minutesData', 'updatedAt'])
+        && isValidMinutesData(data.minutesData)
+        && data.minutesData.diff(prev.minutesData).affectedKeys().hasOnly(['attendees', 'signatories'])
         && ('attendees' in prev.minutesData)
         && data.minutesData.attendees.size() == prev.minutesData.attendees.size();
     }
 
     function canUpdateSharedMinutes(data, prev, minutesId, uid, email) {
-      return isValidSharedMinutesBase(data, minutesId, false)
-        && (fieldUnchanged(data, prev, 'minutesData') || isValidMinutesData(data.minutesData))
-        && (fieldUnchanged(data, prev, 'templateConfig') || isValidTemplateConfig(data.templateConfig))
-        && (!('id' in prev) || data.id == prev.id)
-        && data.creatorUid == prev.creatorUid
-        && data.creatorEmail == prev.creatorEmail
-        && fieldUnchanged(data, prev, 'creatorName')
-        && fieldUnchanged(data, prev, 'createdAt')
-        && fieldUnchanged(data, prev, 'createdAtLabel')
+      let changed = data.diff(prev).affectedKeys();
+      let isSec = isMinutesSecretary(prev, email);
+      return hasOnlySharedMinutesKeys(data)
         && data.updatedAt == request.time
         && (
           // Action 1a: Full edit open minutes (active Secretary ONLY)
-          (
-            prev.status == 'open'
-            && isMinutesSecretary(prev, email)
-            && data.status == 'open'
-            && email in data.participantEmails
-            && (!('secretaryEmail' in data) || data.secretaryEmail.lower() == email)
-            && fieldUnchanged(data, prev, 'lastJoinedInviteToken')
-          )
+          canSecretaryEditOpenMinutes(data, prev, changed, minutesId, email, isSec)
           ||
           // Action 1b: Content/metadata edit on open minutes by invited Editor (CANNOT close or change membership/roles)
-          (
-            prev.status == 'open'
-            && isEditorParticipant(prev, email)
-            && data.status == 'open'
-            && fieldUnchanged(data, prev, 'groupId')
-            && fieldUnchanged(data, prev, 'groupName')
-            && secretaryAndLinkFieldsUnchanged(data, prev)
-            && fieldUnchanged(data, prev, 'chairpersonEmail')
-            && fieldUnchanged(data, prev, 'chairpersonName')
-            && membershipFieldsUnchanged(data, prev)
-          )
+          canEditorEditOpenMinutes(data, prev, changed, email)
           ||
           // Action 2: Finalize and close minutes (active Secretary ONLY)
-          (
-            prev.status == 'open'
-            && isMinutesSecretary(prev, email)
-            && data.status == 'closed'
-            && data.closedAt == request.time
-            && data.closedByUid == uid
-            && data.closedByEmail == email
-            && coreMetaUnchanged(data, prev)
-            && secretaryAndLinkFieldsUnchanged(data, prev)
-            && membershipFieldsUnchanged(data, prev)
-            && fieldUnchanged(data, prev, 'minutesData')
-            && fieldUnchanged(data, prev, 'templateConfig')
-          )
+          canSecretaryCloseMinutes(data, prev, changed, uid, email, isSec)
           ||
           // Action 3: Sync updated group members into open minutes belonging to that group (ONLY group owner; non-escalating role pruning)
-          (
-            prev.status == 'open'
-            && ('groupId' in prev)
-            && prev.groupId != ''
-            && data.status == 'open'
-            && secretaryAndLinkFieldsUnchanged(data, prev)
-            && coreMetaUnchanged(data, prev)
-            && closedFieldsUnchanged(data, prev)
-            && fieldUnchanged(data, prev, 'minutesData')
-            && fieldUnchanged(data, prev, 'templateConfig')
-            && (currentSecretaryEmail(prev) == '' || currentSecretaryEmail(prev) in data.participantEmails)
-            && listSubsetOrUnchanged(data, prev, 'commenterEmails')
-            && listSubsetOrUnchanged(data, prev, 'editorEmails')
-            && exists(/databases/$(database)/documents/groups/$(prev.groupId))
-            && isGroupOwner(get(/databases/$(database)/documents/groups/$(prev.groupId)).data, uid)
-          )
+          canGroupOwnerSyncMembers(data, prev, changed, uid)
           ||
           // Action 4: Non-secretary participant removes ONLY their own access (open or closed; document preserved)
-          canSelfRemoveParticipantOnly(data, prev, email)
+          canSelfRemoveParticipantOnly(data, prev, changed, email, isSec)
           ||
           // Action 5: Verified user joins (or rejoins) open minutes via an active shareable invite token
-          (
-            prev.status == 'open'
-            && data.status == 'open'
-            && ('lastJoinedInviteToken' in data)
-            && isValidInviteToken(data.lastJoinedInviteToken)
-            && coreMetaUnchanged(data, prev)
-            && fieldUnchanged(data, prev, 'secretaryEmail')
-            && fieldUnchanged(data, prev, 'secretaryName')
-            && fieldUnchanged(data, prev, 'allowLinkInvites')
-            && closedFieldsUnchanged(data, prev)
-            && fieldUnchanged(data, prev, 'templateConfig')
-            && exists(/databases/$(database)/documents/minutesInvites/$(data.lastJoinedInviteToken))
-            && canJoinViaInviteData(
-              data,
-              prev,
-              minutesId,
-              email,
-              get(/databases/$(database)/documents/minutesInvites/$(data.lastJoinedInviteToken)).data
-            )
-          )
+          canJoinViaInvite(data, prev, changed, minutesId, email)
           ||
           // Action 6: Active Secretary transfers Secretary role to any currently joined participant (open only)
-          canTransferSecretaryManually(data, prev, email)
+          canTransferSecretaryManually(data, prev, changed, email, isSec)
           ||
           // Action 7: Active Secretary removes ONLY their own access & hands off Secretary to first editor
-          canSecretarySelfRemoveWithHandoff(data, prev, email)
+          canSecretarySelfRemoveWithHandoff(data, prev, changed, email, isSec)
           ||
           // Action 8: Joined participant confirms own attendance, edits own name/role, or unlinks own email (open only)
-          canSelfManageOwnAttendeeEntry(data, prev, email)
+          canSelfManageOwnAttendeeEntry(data, prev, changed, email)
         );
     }
 

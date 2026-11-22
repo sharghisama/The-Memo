@@ -602,6 +602,8 @@ export default function App() {
 
   const finalizeAcceptInviteResult = (result: Awaited<ReturnType<typeof acceptMinutesInvite>>) => {
     clearInviteFromUrlAndStorage();
+    setBannerError(null);
+    clearAuthError();
     setPendingInviteToken(null);
     setPendingAttendeeInvitePreview(null);
     setPendingOpenTarget('invite-preview');
@@ -1062,9 +1064,17 @@ export default function App() {
         syncedActiveFileIdRef.current = activeFile.id;
         const fileMinutes = normalizeMeetingMinutesDigits(activeFile.minutesData);
         const fileTemplate = normalizeConfig(activeFile.templateConfig);
-        setSavedSnapshot(
-          serializeDocumentSnapshot(fileMinutes, fileTemplate, latestCollabRef.current)
-        );
+        const personalCollab: MinutesCollabSettings = {
+          groupId: '',
+          groupName: '',
+          chairpersonEmail: '',
+          chairpersonName: '',
+          participants: userEmail
+            ? [{ email: userEmail, name: toPersianDigits(user?.displayName || userEmail) }]
+            : [],
+        };
+        setDraftCollab(personalCollab);
+        setSavedSnapshot(serializeDocumentSnapshot(fileMinutes, fileTemplate, personalCollab));
         setDismissedPromptSnapshot(null);
       }
     } else {
@@ -1209,6 +1219,9 @@ export default function App() {
         existingMatch?.fileName ||
         'صورت‌جلسه جدید';
 
+      const prevGroupId = (existingMatch?.groupId || '').trim();
+      const nextGroupId = (draftCollab.groupId || '').trim();
+
       const savedId = await saveMinutesFile({
         existingFileId: targetId,
         fileName: resolvedFileName,
@@ -1227,6 +1240,14 @@ export default function App() {
       markSnapshotClean(minutesData, templateConfig, draftCollab);
       setJustSavedCloud(true);
       setTimeout(() => setJustSavedCloud(false), 1800);
+
+      if (nextGroupId && nextGroupId !== prevGroupId) {
+        setInfoBanner(
+          `گروه «${toPersianDigits(draftCollab.groupName || 'انتخاب‌شده')}» با موفقیت به این صورت‌جلسه اطلاق و ذخیره شد.`
+        );
+      } else if (!nextGroupId && prevGroupId) {
+        setInfoBanner('اطلاق گروه از این صورت‌جلسه حذف و تغییرات ذخیره شد.');
+      }
 
       // Offer explicit Gmail notification when opening/sharing minutes with new participants
       const otherParticipants = Array.from(
@@ -2926,6 +2947,12 @@ export default function App() {
                     activeFileId={activeFileId}
                     approvals={activeApprovals}
                     savedAttendees={activeFile?.minutesData.attendees || []}
+                    savedGroupId={activeFile?.groupId || ''}
+                    savedGroupName={activeFile?.groupName || ''}
+                    hasUnsavedChanges={hasUnsavedChanges}
+                    isSaving={isSavingCloud}
+                    justSaved={justSavedCloud}
+                    onSaveChanges={() => handleSaveCurrentToCloud()}
                   />
                 ) : activeTab === 'saved' ? (
                   <SavedTemplatesPanel
