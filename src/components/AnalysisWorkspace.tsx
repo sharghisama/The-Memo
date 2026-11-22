@@ -36,14 +36,14 @@ import { handlePersianDigitInput, toPersianDigits } from '../utils/persianNumber
 import { readApiJson } from '../utils/apiResponse';
 import { LoadingSpinner } from './LoadingSpinner';
 
-interface CitationItem {
+export interface CitationItem {
   minutesId: string;
   title: string;
   date: string;
   excerpt: string;
 }
 
-interface AnalysisMessage {
+export interface AnalysisMessage {
   id: string;
   role: 'user' | 'model';
   text: string;
@@ -64,16 +64,22 @@ interface AnalysisWorkspaceProps {
   initialGroupScopeRequest?: { groupId: string; nonce: number } | null;
 }
 
-type SearchTargetFilter = 'all' | 'people' | 'resolutions' | 'decisions' | 'summary' | 'agenda';
-type SearchMatchMode = 'allTerms' | 'exact';
+export type SearchTargetFilter =
+  | 'all'
+  | 'people'
+  | 'resolutions'
+  | 'decisions'
+  | 'summary'
+  | 'agenda';
+export type SearchMatchMode = 'allTerms' | 'exact';
 
-interface SearchFieldEntry {
+export interface SearchFieldEntry {
   category: Exclude<SearchTargetFilter, 'all'> | 'meta';
   sectionLabel: string;
   text: string;
 }
 
-interface SearchMatchHit {
+export interface SearchMatchHit {
   id: string;
   category: Exclude<SearchTargetFilter, 'all'> | 'meta';
   sectionLabel: string;
@@ -81,7 +87,7 @@ interface SearchMatchHit {
   ranges: Array<[number, number]>;
 }
 
-interface DocumentSearchResult {
+export interface DocumentSearchResult {
   file: SavedMinutesFile;
   hits: SearchMatchHit[];
 }
@@ -250,7 +256,10 @@ function extractWindowedSnippets(
   });
 }
 
-function renderHighlightedText(text: string, ranges: Array<[number, number]>): React.ReactNode {
+export function renderHighlightedText(
+  text: string,
+  ranges: Array<[number, number]>
+): React.ReactNode {
   if (ranges.length === 0) return text;
   const nodes: React.ReactNode[] = [];
   let cursor = 0;
@@ -277,7 +286,7 @@ function renderHighlightedText(text: string, ranges: Array<[number, number]>): R
   return nodes;
 }
 
-const QUICK_CHAT_PROMPTS: Array<{ id: string; label: string; prompt: string }> = [
+export const QUICK_CHAT_PROMPTS: Array<{ id: string; label: string; prompt: string }> = [
   {
     id: 'open-resolutions-month',
     label: 'لیست مصوبات باز این ماه',
@@ -309,6 +318,244 @@ const QUICK_CHAT_PROMPTS: Array<{ id: string; label: string; prompt: string }> =
       'در دو ماه اخیر چند مصوبه در صورت‌جلسات انتخاب‌شده ثبت شده است؟ موارد را با ذکر موضوع و تاریخ فهرست کن.',
   },
 ];
+
+export function computeAdvancedSearchResults(
+  selectedFiles: SavedMinutesFile[],
+  advancedQuery: string,
+  searchTarget: SearchTargetFilter,
+  searchMatchMode: SearchMatchMode
+): {
+  hasQuery: boolean;
+  documents: DocumentSearchResult[];
+  totalHits: number;
+} {
+  const normalizedQuery = buildNormalizedTextMap(advancedQuery).normalized;
+  const normalizedTerms = Array.from(
+    new Set(normalizedQuery.split(' ').filter((t) => t.length > 0))
+  );
+
+  if (!normalizedQuery) {
+    return {
+      hasQuery: false,
+      documents: [] as DocumentSearchResult[],
+      totalHits: 0,
+    };
+  }
+
+  const documents: DocumentSearchResult[] = [];
+  let totalHits = 0;
+
+  for (const file of selectedFiles) {
+    const md = file.minutesData;
+    const entries: SearchFieldEntry[] = [];
+
+    if (searchTarget === 'all') {
+      const docTitle = (file.title || md?.title || file.fileName || '').trim();
+      if (docTitle) {
+        entries.push({
+          category: 'meta',
+          sectionLabel: 'عنوان صورت‌جلسه',
+          text: toPersianDigits(docTitle),
+        });
+      }
+      if (file.fileName && file.fileName.trim() && file.fileName.trim() !== docTitle) {
+        entries.push({
+          category: 'meta',
+          sectionLabel: 'نام فایل',
+          text: toPersianDigits(file.fileName.trim()),
+        });
+      }
+      const metaParts = [
+        md?.documentNumber ? `شماره: ${md.documentNumber}` : '',
+        file.meetingDate || md?.date ? `تاریخ: ${file.meetingDate || md?.date}` : '',
+        file.groupName ? `گروه: ${file.groupName}` : '',
+        md?.location ? `محل: ${md.location}` : '',
+        md?.nextMeeting ? `جلسه بعد: ${md.nextMeeting}` : '',
+      ].filter(Boolean);
+      if (metaParts.length > 0) {
+        entries.push({
+          category: 'meta',
+          sectionLabel: 'مشخصات جلسه',
+          text: toPersianDigits(metaParts.join(' · ')),
+        });
+      }
+    }
+
+    if (searchTarget === 'all' || searchTarget === 'people') {
+      const chair = (file.chairpersonName || md?.chairperson || '').trim();
+      if (chair) {
+        entries.push({
+          category: 'people',
+          sectionLabel: 'رئیس جلسه',
+          text: toPersianDigits(chair),
+        });
+      }
+
+      const sec = (file.secretaryName || file.creatorName || md?.secretary || '').trim();
+      if (sec) {
+        entries.push({
+          category: 'people',
+          sectionLabel: 'دبیر / تنظیم‌کننده',
+          text: toPersianDigits(sec),
+        });
+      }
+
+      for (const att of md?.attendees || []) {
+        if (!att.name?.trim() && !att.role?.trim()) continue;
+        const label = `${att.name?.trim() || ''}${att.role?.trim() ? ` (${att.role.trim()})` : ''} — ${
+          att.present ? 'حاضر' : 'غایب'
+        }`;
+        entries.push({
+          category: 'people',
+          sectionLabel: 'حاضرین و مدعوین',
+          text: toPersianDigits(label),
+        });
+      }
+
+      for (const sig of md?.signatories || []) {
+        if (!sig.name?.trim()) continue;
+        const label = `${sig.name.trim()}${sig.role?.trim() ? ` (${sig.role.trim()})` : ''}`;
+        entries.push({
+          category: 'people',
+          sectionLabel: 'امضاکنندگان',
+          text: toPersianDigits(label),
+        });
+      }
+
+      if (searchTarget === 'people') {
+        for (const d of md?.decisions || []) {
+          if (!d.owner?.trim()) continue;
+          const ownerLine = `${d.owner.trim()}${d.title?.trim() ? ` — اقدام: ${d.title.trim()}` : ''} (${d.status}${
+            d.deadline?.trim() ? ` · مهلت: ${d.deadline.trim()}` : ''
+          })`;
+          entries.push({
+            category: 'people',
+            sectionLabel: 'مسئول پیگیری',
+            text: toPersianDigits(ownerLine),
+          });
+        }
+      }
+
+      for (const part of file.participants || []) {
+        if (!part.name?.trim() && !part.email?.trim()) continue;
+        const label = `${part.name?.trim() || ''}${part.email?.trim() ? ` (${part.email.trim()})` : ''}`;
+        entries.push({
+          category: 'people',
+          sectionLabel: 'اعضای دارای دسترسی',
+          text: toPersianDigits(label),
+        });
+      }
+    }
+
+    if (searchTarget === 'all' || searchTarget === 'agenda') {
+      (md?.agendaItems || []).forEach((item, idx) => {
+        if (!item.text?.trim()) return;
+        entries.push({
+          category: 'agenda',
+          sectionLabel: `دستور جلسه (${toPersianDigits(idx + 1)})`,
+          text: toPersianDigits(item.text.trim()),
+        });
+      });
+    }
+
+    if (searchTarget === 'all' || searchTarget === 'resolutions') {
+      (md?.resolutions || []).forEach((res, idx) => {
+        if (!res.text?.trim()) return;
+        entries.push({
+          category: 'resolutions',
+          sectionLabel: `مصوبه ${toPersianDigits(idx + 1)}`,
+          text: toPersianDigits(res.text.trim()),
+        });
+      });
+    }
+
+    if (searchTarget === 'all' || searchTarget === 'decisions') {
+      (md?.decisions || []).forEach((d, idx) => {
+        if (!d.title?.trim() && !d.owner?.trim()) return;
+        const parts = [
+          d.title?.trim() || '',
+          d.owner?.trim() ? `مسئول: ${d.owner.trim()}` : '',
+          d.deadline?.trim() ? `مهلت: ${d.deadline.trim()}` : '',
+          `وضعیت: ${d.status}`,
+        ].filter(Boolean);
+        entries.push({
+          category: 'decisions',
+          sectionLabel: `پیگیری اقدام ${toPersianDigits(idx + 1)}`,
+          text: toPersianDigits(parts.join(' · ')),
+        });
+      });
+    }
+
+    if (searchTarget === 'all' || searchTarget === 'summary') {
+      const rawSummary = toPersianDigits((md?.summary || '').trim());
+      if (rawSummary) {
+        const lines = rawSummary
+          .split(/\n+/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        lines.forEach((line) => {
+          entries.push({
+            category: 'summary',
+            sectionLabel: 'شرح مذاکرات و گزارش‌ها',
+            text: line,
+          });
+        });
+      }
+    }
+
+    const hits: SearchMatchHit[] = [];
+    let hitSeq = 0;
+
+    for (const entry of entries) {
+      if (entry.category === 'summary') {
+        const snippets = extractWindowedSnippets(
+          entry.text,
+          normalizedQuery,
+          normalizedTerms,
+          searchMatchMode
+        );
+        for (const snippet of snippets) {
+          hitSeq += 1;
+          hits.push({
+            id: `${file.id}-hit-${hitSeq}`,
+            category: entry.category,
+            sectionLabel: entry.sectionLabel,
+            excerpt: snippet.excerpt,
+            ranges: snippet.ranges,
+          });
+        }
+      } else {
+        const matchedRanges = findMatchedRanges(
+          entry.text,
+          normalizedQuery,
+          normalizedTerms,
+          searchMatchMode
+        );
+        if (matchedRanges.length > 0) {
+          hitSeq += 1;
+          hits.push({
+            id: `${file.id}-hit-${hitSeq}`,
+            category: entry.category,
+            sectionLabel: entry.sectionLabel,
+            excerpt: entry.text,
+            ranges: matchedRanges,
+          });
+        }
+      }
+    }
+
+    if (hits.length > 0) {
+      totalHits += hits.length;
+      documents.push({ file, hits });
+    }
+  }
+
+  return {
+    hasQuery: true,
+    documents,
+    totalHits,
+  };
+}
 
 export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
   isAuthenticated,
@@ -1681,706 +1928,6 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
         )}
       </div>
 
-      {/* Main Two-Pane Analysis Area */}
-      <div className="flex flex-col lg:flex-row lg:h-[max(540px,calc(100vh-195px))] shrink-0 lg:overflow-hidden min-h-0">
-      {/* Right Sources Pane (NotebookLM-style Selectable Minutes Sources) */}
-      <div className="w-full lg:w-[350px] xl:w-[400px] lg:h-full min-h-0 bg-white border-b lg:border-b-0 lg:border-l border-slate-200 flex flex-col lg:overflow-hidden shrink-0">
-        <div className="p-4 border-b border-slate-200 space-y-3 shrink-0">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900">منابع تحلیل (صورت‌جلسات)</h2>
-              <p className="text-[11px] text-slate-500 tabular-nums">
-                {toPersianDigits(selectedIds.length)} از {toPersianDigits(scopedFiles.length)} صورت‌جلسه انتخاب‌شده
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={scopedFiles.length === 0}
-                onClick={handleSelectAll}
-                className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-45 whitespace-nowrap shrink-0"
-              >
-                انتخاب همه
-              </button>
-              <button
-                type="button"
-                disabled={selectedIds.length === 0}
-                onClick={handleClearAll}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-45 whitespace-nowrap shrink-0"
-              >
-                پاکسازی
-              </button>
-            </div>
-          </div>
-
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchText}
-              onChange={(e) => handlePersianDigitInput(e, setSearchText)}
-              placeholder="جستجو بین منابع..."
-              className="w-full rounded-md border border-slate-300 bg-slate-50/70 pr-8 pl-2.5 py-1.5 text-xs focus:border-blue-600 focus:bg-white focus:outline-none"
-            />
-          </div>
-
-          <div className="flex items-center gap-2">
-            <div className="flex-1 grid grid-cols-3 rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
-              {(
-                [
-                  { id: 'all', label: 'همه' },
-                  { id: 'open', label: 'باز' },
-                  { id: 'closed', label: 'بسته' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setStatusFilter(opt.id)}
-                  className={`py-1 rounded font-semibold transition-colors ${
-                    statusFilter === opt.id
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            {selectedScope === 'all' && groupOptions.length > 0 && (
-              <select
-                value={groupFilter}
-                onChange={(e) => setGroupFilter(e.target.value)}
-                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 focus:border-blue-600 focus:outline-none max-w-[130px]"
-              >
-                <option value="all">همه گروه‌ها</option>
-                {groupOptions.map(([gid, gname]) => (
-                  <option key={gid} value={gid}>
-                    {gname}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-        </div>
-
-        <div className="flex-1 min-h-0 max-h-[360px] lg:max-h-none overflow-y-auto p-2.5 space-y-1.5">
-          {filesLoading ? (
-            <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500">
-              <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
-              <span>در حال بارگذاری صورت‌جلسات...</span>
-            </div>
-          ) : filteredFiles.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500 space-y-1">
-              <FileText className="w-5 h-5 text-slate-400 mx-auto" />
-              <div>هیچ صورت‌جلسه‌ای مطابق این فیلتر یافت نشد.</div>
-            </div>
-          ) : (
-            filteredFiles.map((file) => {
-              const checked = selectedIds.includes(file.id);
-              const displayTitle = toPersianDigits(file.fileName || file.title || 'صورت‌جلسه');
-
-              return (
-                <div
-                  key={file.id}
-                  onClick={() => handleToggleOne(file.id)}
-                  role="checkbox"
-                  aria-checked={checked}
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === ' ' || e.key === 'Enter') {
-                      e.preventDefault();
-                      handleToggleOne(file.id);
-                    }
-                  }}
-                  className={`cursor-pointer rounded-md border px-2.5 py-1.5 transition-colors flex items-center justify-between gap-2 ${
-                    checked
-                      ? 'border-blue-500 bg-blue-50/50'
-                      : 'border-slate-200 bg-white hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span className="text-blue-700 shrink-0">
-                      {checked ? (
-                        <CheckSquare className="w-4 h-4" />
-                      ) : (
-                        <Square className="w-4 h-4 text-slate-400" />
-                      )}
-                    </span>
-                    <span
-                      title={displayTitle}
-                      className="text-[11px] font-normal text-slate-800 truncate"
-                    >
-                      {displayTitle}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenMinutes(file);
-                    }}
-                    className="inline-flex items-center gap-1 text-[11px] text-blue-700 hover:text-blue-900 font-semibold whitespace-nowrap shrink-0"
-                  >
-                    باز کردن
-                    <ExternalLink className="w-3 h-3" />
-                  </button>
-                </div>
-              );
-            })
-          )}
-        </div>
-      </div>
-
-      {/* Left/Main Analysis & Advanced Text Search Pane */}
-      <div className="flex-1 min-w-0 min-h-[480px] lg:min-h-0 lg:h-full flex flex-col bg-slate-50 lg:overflow-hidden">
-        {/* Toolbar with 2-Mode Segmented Switcher */}
-        <div className="bg-white border-b border-slate-200 px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            {workspaceMode === 'chat' ? (
-              <Sparkles className="w-4 h-4 text-blue-700 shrink-0" />
-            ) : (
-              <Search className="w-4 h-4 text-blue-700 shrink-0" />
-            )}
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-slate-900 truncate">
-                {workspaceMode === 'chat'
-                  ? `دستیار تحلیل مستند · ${selectedScopeLabel}`
-                  : `جستجوی متنی پیشرفته · ${selectedScopeLabel}`}
-              </div>
-              <div className="text-[11px] text-slate-500 tabular-nums truncate">
-                {workspaceMode === 'chat'
-                  ? `پاسخ‌دهی صرفاً محدود به ${toPersianDigits(selectedFiles.length)} منبع انتخاب‌شده از ${selectedScopeLabel} بدون تولید اطلاعات خارج از متن`
-                  : `جستجوی کلیدواژه یا نام افراد در بین ${toPersianDigits(selectedFiles.length)} صورت‌جلسه انتخاب‌شده از ${selectedScopeLabel}`}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {/* Segmented Mode Toggle */}
-            <div
-              role="tablist"
-              aria-label="حالت پنل تحلیل"
-              className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={workspaceMode === 'chat'}
-                onClick={() => setWorkspaceMode('chat')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  workspaceMode === 'chat'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Bot className="w-3.5 h-3.5" />
-                چت تحلیلی
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={workspaceMode === 'search'}
-                onClick={() => setWorkspaceMode('search')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  workspaceMode === 'search'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Search className="w-3.5 h-3.5" />
-                جستجوی متنی پیشرفته
-              </button>
-            </div>
-
-            {workspaceMode === 'chat' && messages.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveScopeMessages([]);
-                  setChatError(null);
-                }}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                گفت‌وگوی جدید
-              </button>
-            )}
-
-            {workspaceMode === 'search' &&
-              advancedSearchResults.hasQuery &&
-              advancedSearchResults.documents.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopySearchResults()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-                >
-                  {copiedSearchResults ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-700" />
-                      <span className="text-emerald-800">نتایج کپی شد</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>کپی نتایج متنی</span>
-                    </>
-                  )}
-                </button>
-              )}
-          </div>
-        </div>
-
-        {workspaceMode === 'chat' ? (
-          <>
-            {/* Messages Feed */}
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 lg:p-8 space-y-5">
-              {messages.length === 0 ? (
-                <div className="max-w-2xl mx-auto py-8 space-y-6">
-                  <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-2.5 text-right">
-                    <div className="flex items-center gap-2 text-blue-800 font-bold text-sm">
-                      <Bot className="w-5 h-5" />
-                      <span>پرسش از صورت‌جلسات انتخاب‌شده</span>
-                    </div>
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      صورت‌جلسات مورد نظر خود را از پنل منابع سمت راست انتخاب کنید و هر پرسشی درباره مصوبات، تصمیمات، موضوعات مالی، مسئولین پیگیری یا بازه‌های زمانی (مانند دو ماه اخیر) بپرسید. پاسخ‌ها فقط و دقیقاً بر پایه متن اسناد انتخاب‌شده با ذکر منبع ارائه می‌شوند.
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <div className="max-w-3xl mx-auto space-y-4">
-                  {messages.map((msg) => (
-                    <div
-                      key={msg.id}
-                      className={`flex ${msg.role === 'user' ? 'justify-start' : 'justify-end'}`}
-                    >
-                      {msg.role === 'user' ? (
-                        <div className="max-w-[85%] rounded-xl rounded-tr-xs bg-slate-900 text-white px-4 py-3 text-xs leading-relaxed">
-                          {msg.text}
-                        </div>
-                      ) : (
-                        <div className="w-full rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3 shadow-xs">
-                          {msg.foundInSources === false && (
-                            <div className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] font-semibold text-amber-900">
-                              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                              <span>در منابع انتخاب‌شده اطلاعات مستقیمی برای این پرسش یافت نشد</span>
-                            </div>
-                          )}
-
-                          <div className="text-xs sm:text-[13px] text-slate-800 leading-relaxed whitespace-pre-line">
-                            {msg.text}
-                          </div>
-
-                          {msg.citations && msg.citations.length > 0 && (
-                            <div className="border-t border-slate-100 pt-3 space-y-2">
-                              <div className="text-[11px] font-bold text-slate-600">
-                                منابع استنادشده ({toPersianDigits(msg.citations.length)}):
-                              </div>
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                {msg.citations.map((cit, idx) => {
-                                  const matchedFile = fileMap.get(cit.minutesId);
-                                  return (
-                                    <div
-                                      key={`${cit.minutesId}-${idx}`}
-                                      className="rounded-md border border-slate-200 bg-slate-50/70 p-2.5 space-y-1 text-[11px]"
-                                    >
-                                      <div className="flex items-center justify-between gap-2">
-                                        <span className="font-bold text-slate-900 truncate">
-                                          {cit.title}
-                                          {cit.date ? ` (${cit.date})` : ''}
-                                        </span>
-                                        {matchedFile && (
-                                          <button
-                                            type="button"
-                                            onClick={() => onOpenMinutes(matchedFile)}
-                                            className="inline-flex items-center gap-0.5 text-blue-700 hover:text-blue-900 font-semibold shrink-0"
-                                          >
-                                            مشاهده
-                                            <ExternalLink className="w-3 h-3" />
-                                          </button>
-                                        )}
-                                      </div>
-                                      {cit.excerpt && (
-                                        <p className="text-slate-600 leading-relaxed line-clamp-2">
-                                          «{cit.excerpt}»
-                                        </p>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-
-                  {isAnalyzing && (
-                    <div className="rounded-xl border border-slate-200 bg-white p-4 flex items-center gap-2.5 text-xs text-slate-600">
-                      <Loader2 className="w-4 h-4 animate-spin text-blue-700 shrink-0" />
-                      <span>
-                        در حال بررسی دقیق {toPersianDigits(selectedFiles.length)} صورت‌جلسه انتخاب‌شده...
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Input Composer */}
-            <div className="bg-white border-t border-slate-200 p-4 shrink-0">
-              <div className="max-w-3xl mx-auto space-y-2">
-                {chatError && (
-                  <div className="rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-800">
-                    {chatError}
-                  </div>
-                )}
-
-                {selectedFiles.length === 0 && (
-                  <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 flex items-center justify-between gap-2">
-                    <span>
-                      {scopedFiles.length === 0
-                        ? 'در این محدوده هنوز صورت‌جلسه‌ای ثبت نشده است.'
-                        : 'هیچ منبعی انتخاب نشده است. حداقل یک صورت‌جلسه را از ستون سمت راست انتخاب کنید.'}
-                    </span>
-                    {scopedFiles.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleSelectAll}
-                        className="font-bold text-blue-800 hover:underline shrink-0"
-                      >
-                        انتخاب همه
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* Quick-Question Prompt Buttons (چیپ‌های پرسش آماده) */}
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-500">
-                    پرسش‌های آماده (درج در کادر پرسش برای بررسی و ارسال روی {toPersianDigits(selectedFiles.length)} منبع انتخاب‌شده):
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {QUICK_CHAT_PROMPTS.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        disabled={isAnalyzing}
-                        onClick={() => {
-                          setChatError(null);
-                          setQuestionInput(item.prompt);
-                          requestAnimationFrame(() => {
-                            const el = questionInputRef.current;
-                            if (el) {
-                              el.focus();
-                              el.setSelectionRange(el.value.length, el.value.length);
-                            }
-                          });
-                        }}
-                        title={item.prompt}
-                        className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:border-blue-400 hover:bg-blue-50/70 hover:text-blue-900 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleSendQuestion();
-                  }}
-                  className="flex items-end gap-2"
-                >
-                  <textarea
-                    ref={questionInputRef}
-                    rows={3}
-                    value={questionInput}
-                    onChange={(e) => handlePersianDigitInput(e, setQuestionInput)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleSendQuestion();
-                      }
-                    }}
-                    placeholder="پرسش خود را درباره صورت‌جلسات انتخاب‌شده بنویسید (مثلاً: در دو ماه اخیر چند مصوبه درباره تامین مالی داشتیم؟)..."
-                    className="flex-1 rounded-lg border border-slate-300 bg-slate-50/60 px-3.5 py-2.5 text-xs leading-relaxed text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none resize-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isAnalyzing || !questionInput.trim() || selectedFiles.length === 0}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-45 transition-colors shrink-0 h-[42px]"
-                  >
-                    {isAnalyzing ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Send className="w-4 h-4" />
-                    )}
-                    ارسال
-                  </button>
-                </form>
-              </div>
-            </div>
-          </>
-        ) : (
-          /* Advanced Text Search Mode (جستجوی متنی پیشرفته بین سورس‌های انتخاب‌شده) */
-          <div className="flex-1 flex flex-col min-h-0">
-            {/* Search Controls Header */}
-            <div className="bg-white border-b border-slate-200 px-4 sm:px-5 py-3.5 space-y-3 shrink-0">
-              <div className="max-w-4xl mx-auto space-y-2.5">
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <div className="relative flex-1">
-                    <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={advancedQuery}
-                      onChange={(e) => {
-                        setCopiedSearchResults(false);
-                        handlePersianDigitInput(e, setAdvancedQuery);
-                      }}
-                      placeholder="عبارت کلیدی یا نام شخص را در بین منابع انتخاب‌شده جستجو کنید (مثلاً: بودجه، تامین مالی، علی محمدی)..."
-                      className="w-full rounded-lg border border-slate-300 bg-slate-50/70 pr-9 pl-9 py-2 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
-                    />
-                    {advancedQuery && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAdvancedQuery('');
-                          setCopiedSearchResults(false);
-                        }}
-                        aria-label="پاک کردن عبارت جستجو"
-                        className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 p-0.5 rounded"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Match Mode Segmented Toggle */}
-                  <div
-                    role="group"
-                    aria-label="نحوه تطابق عبارت"
-                    className="grid grid-cols-2 rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] shrink-0"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setSearchMatchMode('allTerms')}
-                      className={`px-3 py-1.5 rounded-md font-semibold transition-colors whitespace-nowrap ${
-                        searchMatchMode === 'allTerms'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      همه کلمات
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSearchMatchMode('exact')}
-                      className={`px-3 py-1.5 rounded-md font-semibold transition-colors whitespace-nowrap ${
-                        searchMatchMode === 'exact'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      عبارت دقیق
-                    </button>
-                  </div>
-                </div>
-
-                {/* Section Filter Tabs */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
-                    {(
-                      [
-                        { id: 'all', label: 'همه بخش‌ها' },
-                        { id: 'people', label: 'نام افراد و مسئولین' },
-                        { id: 'resolutions', label: 'مصوبات' },
-                        { id: 'decisions', label: 'پیگیری اقدامات' },
-                        { id: 'summary', label: 'شرح مذاکرات' },
-                        { id: 'agenda', label: 'دستور جلسه' },
-                      ] as const
-                    ).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setSearchTarget(tab.id)}
-                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                          searchTarget === tab.id
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {advancedSearchResults.hasQuery && selectedFiles.length > 0 && (
-                    <div className="text-[11px] text-slate-600 tabular-nums">
-                      <strong className="text-slate-900">
-                        {toPersianDigits(advancedSearchResults.totalHits)}
-                      </strong>{' '}
-                      مورد در{' '}
-                      <strong className="text-slate-900">
-                        {toPersianDigits(advancedSearchResults.documents.length)}
-                      </strong>{' '}
-                      صورت‌جلسه (از {toPersianDigits(selectedFiles.length)} منبع انتخابی)
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Text Search Results Body */}
-            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
-              <div className="max-w-4xl mx-auto space-y-4">
-                {selectedFiles.length === 0 ? (
-                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="font-bold">هیچ صورت‌جلسه‌ای به عنوان منبع انتخاب نشده است</div>
-                      <p className="text-amber-800">
-                        برای جستجوی متنی، حداقل یک صورت‌جلسه را از ستون «منابع تحلیل» در سمت راست تیک بزنید.
-                      </p>
-                    </div>
-                    {scopedFiles.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleSelectAll}
-                        className="rounded-lg bg-slate-900 px-3.5 py-2 text-[11px] font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
-                      >
-                        انتخاب همه منابع ({toPersianDigits(scopedFiles.length)})
-                      </button>
-                    )}
-                  </div>
-                ) : !advancedSearchResults.hasQuery ? (
-                  <div className="space-y-4">
-                    <div className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6 space-y-2.5">
-                      <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                        <Search className="w-4 h-4 text-blue-700 shrink-0" />
-                        <span>جستجوی دقیق در متن صورت‌جلسات انتخاب‌شده</span>
-                      </div>
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        عبارت کلیدی، موضوع جلسه، شماره سند یا نام یک شخص (رئیس، دبیر، حاضرین، امضاکنندگان یا مسئول پیگیری) را وارد کنید تا تمام بخش‌های منطبق از{' '}
-                        <span className="font-semibold text-slate-900 tabular-nums">
-                          {toPersianDigits(selectedFiles.length)}
-                        </span>{' '}
-                        صورت‌جلسه انتخاب‌شده به صورت متنی و با هایلایت دقیق نمایش داده شوند.
-                      </p>
-                    </div>
-                  </div>
-                ) : advancedSearchResults.documents.length === 0 ? (
-                  <div className="rounded-xl border border-slate-200 bg-white p-6 text-center space-y-2.5">
-                    <Search className="w-5 h-5 text-slate-400 mx-auto" />
-                    <div className="text-xs font-bold text-slate-900">
-                      موردی برای «{toPersianDigits(advancedQuery.trim())}» یافت نشد
-                    </div>
-                    <p className="text-[11px] text-slate-500 leading-relaxed max-w-md mx-auto">
-                      در {toPersianDigits(selectedFiles.length)} صورت‌جلسه انتخاب‌شده و بخش انتخابی فعلی نتیجه‌ای وجود نداشت. می‌توانید فیلتر بخش را روی «همه بخش‌ها» بگذارید یا منابع بیشتری را از ستون سمت راست انتخاب کنید.
-                    </p>
-                    {(searchTarget !== 'all' || searchMatchMode === 'exact') && (
-                      <div className="pt-1 flex items-center justify-center gap-2">
-                        {searchTarget !== 'all' && (
-                          <button
-                            type="button"
-                            onClick={() => setSearchTarget('all')}
-                            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
-                          >
-                            جستجو در همه بخش‌ها
-                          </button>
-                        )}
-                        {searchMatchMode === 'exact' && (
-                          <button
-                            type="button"
-                            onClick={() => setSearchMatchMode('allTerms')}
-                            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
-                          >
-                            تغییر به تطابق همه کلمات
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {advancedSearchResults.documents.map(({ file, hits }) => {
-                      const docTitle = toPersianDigits(
-                        file.fileName || file.title || 'صورت‌جلسه'
-                      );
-                      return (
-                        <article
-                          key={file.id}
-                          className="rounded-lg border border-slate-200 bg-white overflow-hidden"
-                        >
-                          {/* Document Result Header */}
-                          <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                            <div className="min-w-0 space-y-0.5">
-                              <h3 className="text-xs font-bold text-slate-900 leading-snug">
-                                {docTitle}
-                              </h3>
-                              <div className="text-[11px] text-slate-500 tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                                {file.meetingDate && (
-                                  <span>{toPersianDigits(file.meetingDate)}</span>
-                                )}
-                                {file.groupName && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>{toPersianDigits(file.groupName)}</span>
-                                  </>
-                                )}
-                                <span aria-hidden="true">·</span>
-                                <span
-                                  className={
-                                    file.status === 'closed'
-                                      ? 'text-emerald-700 font-semibold'
-                                      : 'text-amber-700 font-semibold'
-                                  }
-                                >
-                                  {file.status === 'closed' ? 'بسته' : 'باز'}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span className="text-blue-800 font-semibold">
-                                  {toPersianDigits(hits.length)} تطابق متنی
-                                </span>
-                              </div>
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => onOpenMinutes(file)}
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 hover:border-blue-300 whitespace-nowrap shrink-0"
-                            >
-                              مشاهده صورت‌جلسه
-                              <ExternalLink className="w-3 h-3" />
-                            </button>
-                          </div>
-
-                          {/* Matched Text Snippets */}
-                          <div className="divide-y divide-slate-100">
-                            {hits.map((hit) => (
-                              <div key={hit.id} className="px-4 py-2.5 space-y-1">
-                                <div className="text-[11px] font-semibold text-blue-800">
-                                  {hit.sectionLabel}
-                                </div>
-                                <p className="text-xs text-slate-800 leading-relaxed whitespace-pre-line">
-                                  {renderHighlightedText(hit.excerpt, hit.ranges)}
-                                </p>
-                              </div>
-                            ))}
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-      </div>
         </div>
       )}
     </section>
