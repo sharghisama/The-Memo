@@ -87,5 +87,15 @@ export function formatFirebaseUserMessage(error: unknown): string {
   if (raw.includes('Missing or insufficient permissions')) {
     return 'دسترسی به این بخش مجاز نیست یا نشست کاربری شما منقضی شده است.';
   }
+  const trimmed = raw.trim();
+  const hasPersian = /[\u0600-\u06FF]/.test(trimmed);
+  const looksTechnical =
+    trimmed.startsWith('{') ||
+    trimmed.includes('FirebaseError') ||
+    trimmed.includes('auth/') ||
+    trimmed.includes('firestore/');
+  if (hasPersian && !looksTechnical && trimmed.length <= 400) {
+    return trimmed;
+  }
   return 'خطایی در ارتباط با حساب کاربری یا پایگاه‌داده رخ داد. لطفاً دوباره تلاش کنید.';
 }

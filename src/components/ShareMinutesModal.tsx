@@ -23,6 +23,10 @@ import type {
   ParticipantInfo,
 } from '../types/minutes';
 import { handlePersianDigitInput, toPersianDigits } from '../utils/persianNumbers';
+import {
+  buildDirectMinutesShareUrl as buildDirectMinutesUrl,
+  buildInviteShareUrl as buildInviteUrl,
+} from '../utils/shareUrl';
 
 interface ShareMinutesModalProps {
   isOpen: boolean;
@@ -54,29 +58,6 @@ interface ShareMinutesModalProps {
   }) => Promise<{ emailSent: boolean; emailNotice?: string }>;
   onUpdateMemberRole: (targetEmail: string, role: InviteRole) => Promise<void>;
   onTransferSecretary?: (targetEmail: string) => Promise<void>;
-}
-
-function buildInviteUrl(token: string): string {
-  if (typeof window === 'undefined') return `/?invite=${encodeURIComponent(token)}`;
-  const url = new URL(window.location.href);
-  url.search = '';
-  url.hash = '';
-  url.searchParams.set('invite', token);
-  return url.toString();
-}
-
-function buildDirectMinutesUrl(minutesId: string, confirmAttendee = false): string {
-  if (typeof window === 'undefined') {
-    return `/?minutes=${encodeURIComponent(minutesId)}${confirmAttendee ? '&confirmAttendee=1' : ''}`;
-  }
-  const url = new URL(window.location.href);
-  url.search = '';
-  url.hash = '';
-  url.searchParams.set('minutes', minutesId);
-  if (confirmAttendee) {
-    url.searchParams.set('confirmAttendee', '1');
-  }
-  return url.toString();
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {

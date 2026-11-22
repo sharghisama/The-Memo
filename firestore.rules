@@ -44,13 +44,23 @@ service cloud.firestore {
     }
 
     function currentSecretaryEmail(docData) {
-      return ('secretaryEmail' in docData) ? docData.secretaryEmail : docData.creatorEmail;
+      return ('secretaryEmail' in docData && docData.secretaryEmail is string)
+        ? docData.secretaryEmail.lower()
+        : (('creatorEmail' in docData && docData.creatorEmail is string) ? docData.creatorEmail.lower() : '');
     }
 
     function isMinutesSecretary(docData, email) {
-      return currentSecretaryEmail(docData) != ''
-        && email == currentSecretaryEmail(docData)
-        && email in docData.participantEmails;
+      return (
+          currentSecretaryEmail(docData) != ''
+          && email == currentSecretaryEmail(docData)
+          && email in docData.participantEmails
+        )
+        || (
+          !('secretaryEmail' in docData)
+          && 'creatorUid' in docData
+          && docData.creatorUid == request.auth.uid
+          && email in docData.participantEmails
+        );
     }
 
     function isParentMinutesParticipant(minutesId, email) {
@@ -84,13 +94,13 @@ service cloud.firestore {
           'sections'
         ])
         && cfg.organizationName is string && cfg.organizationName.size() <= 200
-        && (cfg.logoDataUrl == null || (cfg.logoDataUrl is string && cfg.logoDataUrl.size() <= 350000))
-        && cfg.logoSize is number && cfg.logoSize >= 20 && cfg.logoSize <= 200
+        && (!('logoDataUrl' in cfg) || cfg.logoDataUrl == null || (cfg.logoDataUrl is string && cfg.logoDataUrl.size() <= 350000))
+        && (cfg.logoSize is int || cfg.logoSize is float) && cfg.logoSize >= 20 && cfg.logoSize <= 200
         && cfg.showMetaFields is map
         && cfg.showMetaFields.keys().hasOnly(['number', 'date', 'time', 'location', 'attachment'])
         && cfg.accentColor is string && cfg.accentColor.size() <= 20
-        && cfg.fontSizePt is number && cfg.fontSizePt >= 8 && cfg.fontSizePt <= 24
-        && cfg.signatureColumns in [2, 3, 4]
+        && (cfg.fontSizePt is int || cfg.fontSizePt is float) && cfg.fontSizePt >= 8 && cfg.fontSizePt <= 24
+        && (cfg.signatureColumns == 2 || cfg.signatureColumns == 3 || cfg.signatureColumns == 4)
         && cfg.footerText is string && cfg.footerText.size() <= 400
         && cfg.showPageNumber is bool
         && cfg.sections is list && cfg.sections.size() <= 12;
@@ -124,7 +134,7 @@ service cloud.firestore {
         && md.resolutions is list && md.resolutions.size() <= 60
         && md.decisions is list && md.decisions.size() <= 100
         && md.nextMeeting is string && md.nextMeeting.size() <= 4000
-        && md.signatories is list && md.signatories.size() <= 30;
+        && (!('signatories' in md) || (md.signatories is list && md.signatories.size() <= 30));
     }
 
     function isValidUserPrivateProfile(data, userId) {
@@ -336,9 +346,9 @@ service cloud.firestore {
             && email != prev.ownerEmail
             && !(email in data.memberEmails)
             && data.memberEmails.size() == prev.memberEmails.size() - 1
-            && prev.memberEmails.hasAll(data.memberEmails)
+            && (data.memberEmails.size() == 0 || prev.memberEmails.hasAll(data.memberEmails))
             && data.members.size() == prev.members.size() - 1
-            && prev.members.hasAll(data.members)
+            && (data.members.size() == 0 || prev.members.hasAll(data.members))
             && data.diff(prev).affectedKeys().hasOnly([
               'memberEmails',
               'members',
@@ -431,9 +441,13 @@ service cloud.firestore {
         && email in docData.commenterEmails;
     }
 
-    function listUnchanged(data, prev, field) {
+    function fieldUnchanged(data, prev, field) {
       return (!(field in prev) && !(field in data))
         || ((field in prev) && (field in data) && data[field] == prev[field]);
+    }
+
+    function listUnchanged(data, prev, field) {
+      return fieldUnchanged(data, prev, field);
     }
 
     function listAddedSelfOnly(data, prev, field, email) {
@@ -448,7 +462,7 @@ service cloud.firestore {
               || (
                 !(email in prev[field])
                 && data[field].size() == prev[field].size() + 1
-                && data[field].hasAll(prev[field])
+                && (prev[field].size() == 0 || data[field].hasAll(prev[field]))
               )
             )
           )
@@ -466,13 +480,46 @@ service cloud.firestore {
               targetEmail in prev[field]
               && !(targetEmail in data[field])
               && data[field].size() == prev[field].size() - 1
-              && prev[field].hasAll(data[field])
+              && (data[field].size() == 0 || prev[field].hasAll(data[field]))
             )
           )
         );
     }
 
-    function isValidSharedMinutes(data, minutesId) {
+    function listSubsetWithout(data, prev, field, excludedEmail) {
+      return (!(field in prev) && !(field in data))
+        || (
+          (field in prev)
+          && (field in data)
+          && !(excludedEmail in data[field])
+          && data[field].size() <= prev[field].size()
+          && (data[field].size() == 0 || prev[field].hasAll(data[field]))
+        );
+    }
+
+    function listSubsetWithoutTwo(data, prev, field, excludedA, excludedB) {
+      return (!(field in prev) && !(field in data))
+        || (
+          (field in prev)
+          && (field in data)
+          && !(excludedA in data[field])
+          && !(excludedB in data[field])
+          && data[field].size() <= prev[field].size()
+          && (data[field].size() == 0 || prev[field].hasAll(data[field]))
+        );
+    }
+
+    function listSubsetOrUnchanged(data, prev, field) {
+      return (!(field in prev) && !(field in data))
+        || (
+          (field in prev)
+          && (field in data)
+          && data[field].size() <= prev[field].size()
+          && (data[field].size() == 0 || prev[field].hasAll(data[field]))
+        );
+    }
+
+    function isValidSharedMinutesBase(data, minutesId, requireId) {
       return data.keys().hasOnly([
           'id',
           'fileName',
@@ -507,17 +554,17 @@ service cloud.firestore {
           'closedByEmail',
           'closedByName'
         ])
-        && data.id == minutesId
+        && (requireId ? ('id' in data && data.id == minutesId) : (!('id' in data) || data.id == minutesId))
         && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
         && data.title is string && data.title.size() <= 300
-        && data.organizationName is string && data.organizationName.size() <= 200
-        && data.meetingDate is string && data.meetingDate.size() <= 60
-        && data.lastExportedAt is string && data.lastExportedAt.size() <= 60
-        && (data.groupId == '' || isValidId(data.groupId))
-        && data.groupName is string && data.groupName.size() <= 150
+        && (!('organizationName' in data) || (data.organizationName is string && data.organizationName.size() <= 200))
+        && (!('meetingDate' in data) || (data.meetingDate is string && data.meetingDate.size() <= 60))
+        && (!('lastExportedAt' in data) || (data.lastExportedAt is string && data.lastExportedAt.size() <= 60))
+        && (!('groupId' in data) || data.groupId == '' || isValidId(data.groupId))
+        && (!('groupName' in data) || (data.groupName is string && data.groupName.size() <= 150))
         && data.creatorUid is string && data.creatorUid.size() <= 128
         && data.creatorEmail is string && data.creatorEmail.size() <= 254
-        && data.creatorName is string && data.creatorName.size() <= 120
+        && (!('creatorName' in data) || (data.creatorName is string && data.creatorName.size() <= 120))
         && (
           !('secretaryEmail' in data)
           || (
@@ -530,10 +577,15 @@ service cloud.firestore {
           !('secretaryName' in data)
           || (data.secretaryName is string && data.secretaryName.size() <= 120)
         )
-        && data.chairpersonEmail is string
-        && data.chairpersonEmail.size() <= 254
-        && (data.chairpersonEmail == '' || data.chairpersonEmail.size() >= 3)
-        && data.chairpersonName is string && data.chairpersonName.size() <= 120
+        && (
+          !('chairpersonEmail' in data)
+          || (
+            data.chairpersonEmail is string
+            && data.chairpersonEmail.size() <= 254
+            && (data.chairpersonEmail == '' || data.chairpersonEmail.size() >= 3)
+          )
+        )
+        && (!('chairpersonName' in data) || (data.chairpersonName is string && data.chairpersonName.size() <= 120))
         && data.participantEmails is list
         && data.participantEmails.size() <= 60
         && (data.participantEmails.size() == 0 || data.participantEmails[0] is string)
@@ -559,24 +611,23 @@ service cloud.firestore {
         && (!('allowLinkInvites' in data) || data.allowLinkInvites is bool)
         && (
           !('lastJoinedInviteToken' in data)
+          || data.lastJoinedInviteToken == null
           || (
             data.lastJoinedInviteToken is string
             && (data.lastJoinedInviteToken == '' || isValidInviteToken(data.lastJoinedInviteToken))
           )
         )
-        && isValidMinutesData(data.minutesData)
-        && isValidTemplateConfig(data.templateConfig)
-        && data.createdAtLabel is string && data.createdAtLabel.size() <= 60
-        && (data.createdAt is timestamp || data.createdAt == request.time)
+        && (!('createdAtLabel' in data) || (data.createdAtLabel is string && data.createdAtLabel.size() <= 60))
+        && (!('createdAt' in data) || data.createdAt is timestamp || data.createdAt == request.time)
         && (data.updatedAt is timestamp || data.updatedAt == request.time)
         && (
           (
             data.status == 'open'
-            && data.closedAt == null
-            && data.closedAtLabel == ''
-            && data.closedByUid == ''
-            && data.closedByEmail == ''
-            && data.closedByName == ''
+            && (!('closedAt' in data) || data.closedAt == null)
+            && (!('closedAtLabel' in data) || data.closedAtLabel == '' || data.closedAtLabel == null)
+            && (!('closedByUid' in data) || data.closedByUid == '' || data.closedByUid == null)
+            && (!('closedByEmail' in data) || data.closedByEmail == '' || data.closedByEmail == null)
+            && (!('closedByName' in data) || data.closedByName == '' || data.closedByName == null)
           )
           ||
           (
@@ -588,6 +639,68 @@ service cloud.firestore {
             && data.closedByName is string && data.closedByName.size() <= 120
           )
         );
+    }
+
+    function isValidSharedMinutes(data, minutesId) {
+      return isValidSharedMinutesBase(data, minutesId, true)
+        && isValidMinutesData(data.minutesData)
+        && isValidTemplateConfig(data.templateConfig);
+    }
+
+    function coreMetaUnchanged(data, prev) {
+      return fieldUnchanged(data, prev, 'fileName')
+        && fieldUnchanged(data, prev, 'title')
+        && fieldUnchanged(data, prev, 'organizationName')
+        && fieldUnchanged(data, prev, 'meetingDate')
+        && fieldUnchanged(data, prev, 'lastExportedAt')
+        && fieldUnchanged(data, prev, 'groupId')
+        && fieldUnchanged(data, prev, 'groupName')
+        && fieldUnchanged(data, prev, 'chairpersonEmail')
+        && fieldUnchanged(data, prev, 'chairpersonName');
+    }
+
+    function closedFieldsUnchanged(data, prev) {
+      return fieldUnchanged(data, prev, 'closedAt')
+        && fieldUnchanged(data, prev, 'closedAtLabel')
+        && fieldUnchanged(data, prev, 'closedByUid')
+        && fieldUnchanged(data, prev, 'closedByEmail')
+        && fieldUnchanged(data, prev, 'closedByName');
+    }
+
+    function secretaryAndLinkFieldsUnchanged(data, prev) {
+      return fieldUnchanged(data, prev, 'secretaryEmail')
+        && fieldUnchanged(data, prev, 'secretaryName')
+        && fieldUnchanged(data, prev, 'allowLinkInvites')
+        && fieldUnchanged(data, prev, 'lastJoinedInviteToken');
+    }
+
+    function membershipFieldsUnchanged(data, prev) {
+      return fieldUnchanged(data, prev, 'participantEmails')
+        && fieldUnchanged(data, prev, 'participants')
+        && fieldUnchanged(data, prev, 'commenterEmails')
+        && fieldUnchanged(data, prev, 'editorEmails');
+    }
+
+    function minutesDataNonAttendeeSignatoryFieldsUnchanged(md, prevMd) {
+      return fieldUnchanged(md, prevMd, 'title')
+        && fieldUnchanged(md, prevMd, 'documentNumber')
+        && fieldUnchanged(md, prevMd, 'date')
+        && fieldUnchanged(md, prevMd, 'startTime')
+        && fieldUnchanged(md, prevMd, 'endTime')
+        && fieldUnchanged(md, prevMd, 'location')
+        && fieldUnchanged(md, prevMd, 'attachment')
+        && fieldUnchanged(md, prevMd, 'chairperson')
+        && fieldUnchanged(md, prevMd, 'secretary')
+        && fieldUnchanged(md, prevMd, 'agendaItems')
+        && fieldUnchanged(md, prevMd, 'summary')
+        && fieldUnchanged(md, prevMd, 'resolutions')
+        && fieldUnchanged(md, prevMd, 'decisions')
+        && fieldUnchanged(md, prevMd, 'nextMeeting');
+    }
+
+    function minutesDataNonAttendeeFieldsUnchanged(md, prevMd) {
+      return minutesDataNonAttendeeSignatoryFieldsUnchanged(md, prevMd)
+        && fieldUnchanged(md, prevMd, 'signatories');
     }
 
     function canReadSharedMinutes(data, email) {
@@ -620,29 +733,25 @@ service cloud.firestore {
         && (!('allowLinkInvites' in prev) || prev.allowLinkInvites == true)
         && invite.active == true
         && invite.minutesId == minutesId
-        && data.diff(prev).affectedKeys().hasOnly([
-          'participantEmails',
-          'participants',
-          'commenterEmails',
-          'editorEmails',
-          'minutesData',
-          'lastJoinedInviteToken',
-          'updatedAt'
-        ])
         && (
           // First-time join (or rejoin after leaving): adds ONLY self to participantEmails & participants
           (
             !(email in prev.participantEmails)
             && email in data.participantEmails
             && data.participantEmails.size() == prev.participantEmails.size() + 1
-            && data.participantEmails.hasAll(prev.participantEmails)
-            && data.participants.size() == prev.participants.size() + 1
-            && data.participants.hasAll(prev.participants)
-            && data.participants[data.participants.size() - 1] is map
-            && data.participants[data.participants.size() - 1].keys().hasOnly(['email', 'name'])
-            && data.participants[data.participants.size() - 1].email == email
-            && data.participants[data.participants.size() - 1].name is string
-            && data.participants[data.participants.size() - 1].name.size() <= 120
+            && (prev.participantEmails.size() == 0 || data.participantEmails.hasAll(prev.participantEmails))
+            && (
+              (
+                data.participants.size() == prev.participants.size() + 1
+                && (prev.participants.size() == 0 || data.participants.hasAll(prev.participants))
+                && data.participants[data.participants.size() - 1] is map
+                && data.participants[data.participants.size() - 1].keys().hasOnly(['email', 'name'])
+                && data.participants[data.participants.size() - 1].email == email
+                && data.participants[data.participants.size() - 1].name is string
+                && data.participants[data.participants.size() - 1].name.size() <= 120
+              )
+              || data.participants == prev.participants
+            )
           )
           ||
           // Already a participant (e.g., role upgrade or attendee confirmation): membership list unchanged
@@ -660,11 +769,14 @@ service cloud.firestore {
             && listUnchanged(data, prev, 'editorEmails')
           )
           ||
-          // Commenter invite adds ONLY self to commenterEmails and MUST NOT mutate editorEmails
+          // Commenter invite adds ONLY self to commenterEmails (or preserves existing editor role) and MUST NOT mutate editorEmails
           (
             invite.role == 'commenter'
-            && listAddedSelfOnly(data, prev, 'commenterEmails', email)
             && listUnchanged(data, prev, 'editorEmails')
+            && (
+              listAddedSelfOnly(data, prev, 'commenterEmails', email)
+              || (isEditorParticipant(prev, email) && listUnchanged(data, prev, 'commenterEmails'))
+            )
           )
           ||
           // Editor invite adds ONLY self to editorEmails and MUST NOT mutate commenterEmails
@@ -682,9 +794,15 @@ service cloud.firestore {
           (
             ('isAttendee' in invite)
             && invite.isAttendee == true
-            && data.minutesData.diff(prev.minutesData).affectedKeys().hasOnly(['attendees'])
-            && data.minutesData.attendees.size() == prev.minutesData.attendees.size() + 1
-            && data.minutesData.attendees.hasAll(prev.minutesData.attendees)
+            && minutesDataNonAttendeeFieldsUnchanged(data.minutesData, prev.minutesData)
+            && (
+              (!('attendees' in prev.minutesData) && data.minutesData.attendees.size() == 1)
+              || (
+                ('attendees' in prev.minutesData)
+                && data.minutesData.attendees.size() == prev.minutesData.attendees.size() + 1
+                && (prev.minutesData.attendees.size() == 0 || data.minutesData.attendees.hasAll(prev.minutesData.attendees))
+              )
+            )
             && data.minutesData.attendees[data.minutesData.attendees.size() - 1] is map
             && data.minutesData.attendees[data.minutesData.attendees.size() - 1].email == email
             && data.minutesData.attendees[data.minutesData.attendees.size() - 1].status == 'present'
@@ -700,19 +818,20 @@ service cloud.firestore {
         && data.status == prev.status
         && !(email in data.participantEmails)
         && data.participantEmails.size() == prev.participantEmails.size() - 1
-        && prev.participantEmails.hasAll(data.participantEmails)
-        && prev.participants.hasAll(data.participants)
-        && data.participants.size() >= prev.participants.size() - 1
+        && (data.participantEmails.size() == 0 || prev.participantEmails.hasAll(data.participantEmails))
+        && (data.participants.size() == 0 || prev.participants.hasAll(data.participants))
+        && (
+          data.participants.size() >= prev.participants.size() - 1
+          || data.participants.size() >= data.participantEmails.size()
+        )
         && data.participants.size() <= prev.participants.size()
-        && listRemovedSingleOrUnchanged(data, prev, 'commenterEmails', email)
-        && listRemovedSingleOrUnchanged(data, prev, 'editorEmails', email)
-        && data.diff(prev).affectedKeys().hasOnly([
-          'participantEmails',
-          'participants',
-          'commenterEmails',
-          'editorEmails',
-          'updatedAt'
-        ]);
+        && listSubsetWithout(data, prev, 'commenterEmails', email)
+        && listSubsetWithout(data, prev, 'editorEmails', email)
+        && coreMetaUnchanged(data, prev)
+        && secretaryAndLinkFieldsUnchanged(data, prev)
+        && closedFieldsUnchanged(data, prev)
+        && fieldUnchanged(data, prev, 'minutesData')
+        && fieldUnchanged(data, prev, 'templateConfig');
     }
 
     function canSecretarySelfRemoveWithHandoff(data, prev, email) {
@@ -720,39 +839,35 @@ service cloud.firestore {
         && data.status == prev.status
         && !(email in data.participantEmails)
         && data.participantEmails.size() == prev.participantEmails.size() - 1
-        && prev.participantEmails.hasAll(data.participantEmails)
-        && prev.participants.hasAll(data.participants)
-        && data.participants.size() >= prev.participants.size() - 1
+        && (data.participantEmails.size() == 0 || prev.participantEmails.hasAll(data.participantEmails))
+        && (data.participants.size() == 0 || prev.participants.hasAll(data.participants))
+        && (
+          data.participants.size() >= prev.participants.size() - 1
+          || data.participants.size() >= data.participantEmails.size()
+        )
         && data.participants.size() <= prev.participants.size()
         && ('secretaryEmail' in data)
         && ('secretaryName' in data)
         && (
-          // Case A: First editor in prev.editorEmails inherits Secretary role
+          // Case A: An active remaining editor in prev.editorEmails inherits Secretary role (strict non-escalation subset)
           (
             ('editorEmails' in prev)
             && prev.editorEmails is list
             && prev.editorEmails.size() > 0
-            && prev.editorEmails[0] != email
-            && prev.editorEmails[0] in data.participantEmails
-            && data.secretaryEmail == prev.editorEmails[0]
-            && ('editorEmails' in data)
-            && !(data.secretaryEmail in data.editorEmails)
-            && data.editorEmails.size() == prev.editorEmails.size() - 1
-            && prev.editorEmails.hasAll(data.editorEmails)
-            && listRemovedSingleOrUnchanged(data, prev, 'commenterEmails', data.secretaryEmail)
+            && data.secretaryEmail != ''
+            && data.secretaryEmail != email
+            && data.secretaryEmail in data.participantEmails
+            && data.secretaryEmail in prev.editorEmails
+            && listSubsetWithoutTwo(data, prev, 'editorEmails', email, data.secretaryEmail)
+            && listSubsetWithoutTwo(data, prev, 'commenterEmails', email, data.secretaryEmail)
           )
           ||
-          // Case B: No editors available, first remaining participant inherits Secretary role
+          // Case B: No active remaining editors, first remaining participant inherits Secretary role
           (
-            (
-              !('editorEmails' in prev)
-              || prev.editorEmails.size() == 0
-              || !(prev.editorEmails[0] in data.participantEmails)
-            )
-            && data.participantEmails.size() > 0
+            data.participantEmails.size() > 0
             && data.secretaryEmail == data.participantEmails[0]
             && (!('editorEmails' in data) || data.editorEmails.size() == 0)
-            && listRemovedSingleOrUnchanged(data, prev, 'commenterEmails', data.secretaryEmail)
+            && listSubsetWithoutTwo(data, prev, 'commenterEmails', email, data.secretaryEmail)
           )
           ||
           // Case C: No participants remain at all (document preserved for future invite re-entry)
@@ -764,15 +879,12 @@ service cloud.firestore {
             && (!('commenterEmails' in data) || data.commenterEmails.size() == 0)
           )
         )
-        && data.diff(prev).affectedKeys().hasOnly([
-          'participantEmails',
-          'participants',
-          'commenterEmails',
-          'editorEmails',
-          'secretaryEmail',
-          'secretaryName',
-          'updatedAt'
-        ]);
+        && coreMetaUnchanged(data, prev)
+        && fieldUnchanged(data, prev, 'allowLinkInvites')
+        && fieldUnchanged(data, prev, 'lastJoinedInviteToken')
+        && closedFieldsUnchanged(data, prev)
+        && fieldUnchanged(data, prev, 'minutesData')
+        && fieldUnchanged(data, prev, 'templateConfig');
     }
 
     function canTransferSecretaryManually(data, prev, email) {
@@ -784,40 +896,42 @@ service cloud.firestore {
         && data.secretaryEmail != ''
         && data.secretaryEmail != email
         && data.secretaryEmail in prev.participantEmails
-        && listRemovedSingleOrUnchanged(data, prev, 'editorEmails', data.secretaryEmail)
-        && listRemovedSingleOrUnchanged(data, prev, 'commenterEmails', data.secretaryEmail)
-        && data.diff(prev).affectedKeys().hasOnly([
-          'secretaryEmail',
-          'secretaryName',
-          'commenterEmails',
-          'editorEmails',
-          'updatedAt'
-        ]);
+        && listSubsetWithout(data, prev, 'editorEmails', data.secretaryEmail)
+        && listSubsetWithout(data, prev, 'commenterEmails', data.secretaryEmail)
+        && coreMetaUnchanged(data, prev)
+        && fieldUnchanged(data, prev, 'participantEmails')
+        && fieldUnchanged(data, prev, 'participants')
+        && fieldUnchanged(data, prev, 'allowLinkInvites')
+        && fieldUnchanged(data, prev, 'lastJoinedInviteToken')
+        && closedFieldsUnchanged(data, prev)
+        && fieldUnchanged(data, prev, 'minutesData')
+        && fieldUnchanged(data, prev, 'templateConfig');
     }
 
     function canSelfManageOwnAttendeeEntry(data, prev, email) {
       return prev.status == 'open'
         && data.status == 'open'
         && email in prev.participantEmails
-        && data.diff(prev).affectedKeys().hasOnly([
-          'minutesData',
-          'updatedAt'
-        ])
-        && data.minutesData.diff(prev.minutesData).affectedKeys().hasOnly([
-          'attendees',
-          'signatories'
-        ])
+        && coreMetaUnchanged(data, prev)
+        && secretaryAndLinkFieldsUnchanged(data, prev)
+        && membershipFieldsUnchanged(data, prev)
+        && closedFieldsUnchanged(data, prev)
+        && fieldUnchanged(data, prev, 'templateConfig')
+        && minutesDataNonAttendeeSignatoryFieldsUnchanged(data.minutesData, prev.minutesData)
+        && ('attendees' in prev.minutesData)
         && data.minutesData.attendees.size() == prev.minutesData.attendees.size();
     }
 
     function canUpdateSharedMinutes(data, prev, minutesId, uid, email) {
-      return isValidSharedMinutes(data, minutesId)
-        && data.id == prev.id
+      return isValidSharedMinutesBase(data, minutesId, false)
+        && (fieldUnchanged(data, prev, 'minutesData') || isValidMinutesData(data.minutesData))
+        && (fieldUnchanged(data, prev, 'templateConfig') || isValidTemplateConfig(data.templateConfig))
+        && (!('id' in prev) || data.id == prev.id)
         && data.creatorUid == prev.creatorUid
         && data.creatorEmail == prev.creatorEmail
-        && data.creatorName == prev.creatorName
-        && data.createdAt == prev.createdAt
-        && data.createdAtLabel == prev.createdAtLabel
+        && fieldUnchanged(data, prev, 'creatorName')
+        && fieldUnchanged(data, prev, 'createdAt')
+        && fieldUnchanged(data, prev, 'createdAtLabel')
         && data.updatedAt == request.time
         && (
           // Action 1a: Full edit open minutes (active Secretary ONLY)
@@ -825,26 +939,9 @@ service cloud.firestore {
             prev.status == 'open'
             && isMinutesSecretary(prev, email)
             && data.status == 'open'
-            && currentSecretaryEmail(prev) in data.participantEmails
-            && data.diff(prev).affectedKeys().hasOnly([
-              'fileName',
-              'title',
-              'organizationName',
-              'meetingDate',
-              'lastExportedAt',
-              'groupId',
-              'groupName',
-              'chairpersonEmail',
-              'chairpersonName',
-              'participantEmails',
-              'participants',
-              'commenterEmails',
-              'editorEmails',
-              'allowLinkInvites',
-              'minutesData',
-              'templateConfig',
-              'updatedAt'
-            ])
+            && email in data.participantEmails
+            && (!('secretaryEmail' in data) || data.secretaryEmail.lower() == email)
+            && fieldUnchanged(data, prev, 'lastJoinedInviteToken')
           )
           ||
           // Action 1b: Content/metadata edit on open minutes by invited Editor (CANNOT close or change membership/roles)
@@ -852,16 +949,12 @@ service cloud.firestore {
             prev.status == 'open'
             && isEditorParticipant(prev, email)
             && data.status == 'open'
-            && data.diff(prev).affectedKeys().hasOnly([
-              'fileName',
-              'title',
-              'organizationName',
-              'meetingDate',
-              'lastExportedAt',
-              'minutesData',
-              'templateConfig',
-              'updatedAt'
-            ])
+            && fieldUnchanged(data, prev, 'groupId')
+            && fieldUnchanged(data, prev, 'groupName')
+            && secretaryAndLinkFieldsUnchanged(data, prev)
+            && fieldUnchanged(data, prev, 'chairpersonEmail')
+            && fieldUnchanged(data, prev, 'chairpersonName')
+            && membershipFieldsUnchanged(data, prev)
           )
           ||
           // Action 2: Finalize and close minutes (active Secretary ONLY)
@@ -872,30 +965,29 @@ service cloud.firestore {
             && data.closedAt == request.time
             && data.closedByUid == uid
             && data.closedByEmail == email
-            && data.diff(prev).affectedKeys().hasOnly([
-              'status',
-              'closedAt',
-              'closedAtLabel',
-              'closedByUid',
-              'closedByEmail',
-              'closedByName',
-              'updatedAt'
-            ])
+            && coreMetaUnchanged(data, prev)
+            && secretaryAndLinkFieldsUnchanged(data, prev)
+            && membershipFieldsUnchanged(data, prev)
+            && fieldUnchanged(data, prev, 'minutesData')
+            && fieldUnchanged(data, prev, 'templateConfig')
           )
           ||
-          // Action 3: Sync updated group members into open minutes belonging to that group (ONLY group owner)
+          // Action 3: Sync updated group members into open minutes belonging to that group (ONLY group owner; non-escalating role pruning)
           (
             prev.status == 'open'
+            && ('groupId' in prev)
             && prev.groupId != ''
             && data.status == 'open'
+            && secretaryAndLinkFieldsUnchanged(data, prev)
+            && coreMetaUnchanged(data, prev)
+            && closedFieldsUnchanged(data, prev)
+            && fieldUnchanged(data, prev, 'minutesData')
+            && fieldUnchanged(data, prev, 'templateConfig')
             && (currentSecretaryEmail(prev) == '' || currentSecretaryEmail(prev) in data.participantEmails)
+            && listSubsetOrUnchanged(data, prev, 'commenterEmails')
+            && listSubsetOrUnchanged(data, prev, 'editorEmails')
             && exists(/databases/$(database)/documents/groups/$(prev.groupId))
             && isGroupOwner(get(/databases/$(database)/documents/groups/$(prev.groupId)).data, uid)
-            && data.diff(prev).affectedKeys().hasOnly([
-              'participantEmails',
-              'participants',
-              'updatedAt'
-            ])
           )
           ||
           // Action 4: Non-secretary participant removes ONLY their own access (open or closed; document preserved)
@@ -904,8 +996,15 @@ service cloud.firestore {
           // Action 5: Verified user joins (or rejoins) open minutes via an active shareable invite token
           (
             prev.status == 'open'
+            && data.status == 'open'
             && ('lastJoinedInviteToken' in data)
             && isValidInviteToken(data.lastJoinedInviteToken)
+            && coreMetaUnchanged(data, prev)
+            && fieldUnchanged(data, prev, 'secretaryEmail')
+            && fieldUnchanged(data, prev, 'secretaryName')
+            && fieldUnchanged(data, prev, 'allowLinkInvites')
+            && closedFieldsUnchanged(data, prev)
+            && fieldUnchanged(data, prev, 'templateConfig')
             && exists(/databases/$(database)/documents/minutesInvites/$(data.lastJoinedInviteToken))
             && canJoinViaInviteData(
               data,
