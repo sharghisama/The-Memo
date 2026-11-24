@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   BarChart3,
   Bot,
   Check,
@@ -61,6 +62,7 @@ interface AnalysisWorkspaceProps {
   files: SavedMinutesFile[];
   filesLoading: boolean;
   onOpenMinutes: (file: SavedMinutesFile) => void;
+  onBack?: (currentGroupId?: string | null) => void;
   initialGroupScopeRequest?: { groupId: string; nonce: number } | null;
 }
 
@@ -567,6 +569,7 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
   files,
   filesLoading,
   onOpenMinutes,
+  onBack,
   initialGroupScopeRequest,
 }) => {
   // Mandatory scope choice ("تحلیل کجا؟"): null by default so groups never mix automatically
@@ -1406,6 +1409,22 @@ export const AnalysisWorkspace: React.FC<AnalysisWorkspaceProps> = ({
         className="shrink-0 border-b border-slate-200 bg-slate-50 px-4 lg:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3"
       >
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+          {onBack && (
+            <button
+              type="button"
+              onClick={() =>
+                onBack(
+                  selectedScope && selectedScope !== 'all' && selectedScope !== 'ungrouped'
+                    ? selectedScope
+                    : initialGroupScopeRequest?.groupId || null
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+            >
+              <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+              <span>بازگشت</span>
+            </button>
+          )}
           <label
             htmlFor="analysis-group-select"
             className="flex items-center gap-1.5 text-xs font-bold text-slate-900 shrink-0"

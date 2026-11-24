@@ -103,11 +103,15 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
   const [parseError, setParseError] = useState<string | null>(null);
   const [parseSuccess, setParseSuccess] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const audioFileInputRef = useRef<HTMLInputElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<number | null>(null);
+  const isStartingRecordingRef = useRef(false);
   const isUnmountedRef = useRef(false);
+  const selectedSmartTargetRef = useRef<SmartConvertTarget>(selectedSmartTarget);
+  const selectedSmartTargetLabelRef = useRef<string>('کل صورت‌جلسه');
 
   useEffect(() => {
     isUnmountedRef.current = false;
@@ -158,12 +162,25 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       return;
     }
 
+    if (blob.size > 18 * 1024 * 1024) {
+      setParseError('حجم فایل صوتی بیش از حد مجاز (۱۸ مگابایت) است. لطفاً فایل کوتاه‌تری انتخاب یا ضبط کنید.');
+      return;
+    }
+
     setIsTranscribingAudio(true);
     setParseError(null);
     setParseSuccess(null);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 120000);
+
     try {
       const audioBase64 = await blobToBase64(blob);
+      if (!audioBase64) {
+        setParseError('خواندن داده صوتی ضبط‌شده با خطا مواجه شد. لطفاً دوباره تلاش کنید.');
+        return;
+      }
+
       const res = await fetch('/api/transcribe-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -171,8 +188,9 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           audioBase64,
           mimeType: blob.type || fallbackMimeType || 'audio/webm',
           targetSectionLabel:
-            selectedSmartTarget === 'all' ? '' : selectedSmartTargetLabel,
+            selectedSmartTargetRef.current === 'all' ? '' : selectedSmartTargetLabelRef.current,
         }),
+        signal: controller.signal,
       });
       const json = await readApiJson<{ text?: string; error?: string }>(
         res,
@@ -190,23 +208,35 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           const existing = prev.trim();
           return existing ? `${existing}\n${transcribed}` : transcribed;
         });
-        setParseSuccess('صدای ضبط‌شده تحلیل و متن رسمی آن به کادر تبدیل هوشمند اضافه شد. می‌توانید ضبط بعدی را انجام دهید یا دکمه تبدیل هوشمند را بزنید.');
+        setParseSuccess('صدای ضبط‌شده تحلیل و متن رسمی آن به کادر تبدیل هوشمند اضافه شد. اکنون می‌توانید دکمه «تبدیل هوشمند» را بزنید یا ضبط بعدی را انجام دهید.');
       }
     } catch (err: unknown) {
       if (!isUnmountedRef.current) {
-        setParseError(
-          err instanceof Error ? err.message : 'خطا در تحلیل و تبدیل صدا به متن.'
-        );
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setParseError('زمان پردازش صدا به پایان رسید. لطفاً فایل کوتاه‌تری ضبط کرده و دوباره تلاش کنید.');
+        } else {
+          setParseError(
+            err instanceof Error ? err.message : 'خطا در تحلیل و تبدیل صدا به متن.'
+          );
+        }
       }
     } finally {
+      window.clearTimeout(timeoutId);
       if (!isUnmountedRef.current) {
         setIsTranscribingAudio(false);
       }
     }
   };
 
+  const handleAudioFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await transcribeRecordedBlob(file, file.type || 'audio/mpeg');
+  };
+
   const handleToggleAudioRecording = async () => {
-    if (isTranscribingAudio) return;
+    if (isTranscribingAudio || isStartingRecordingRef.current) return;
 
     if (isRecordingAudio) {
       if (recordingTimerRef.current !== null) {
@@ -216,7 +246,23 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       setIsRecordingAudio(false);
       const recorder = mediaRecorderRef.current;
       if (recorder && recorder.state !== 'inactive') {
-        recorder.stop();
+        try {
+          if (recorder.state === 'recording') {
+            recorder.requestData();
+          }
+        } catch {
+          // requestData is optional in some browsers
+        }
+        try {
+          recorder.stop();
+        } catch {
+          if (mediaStreamRef.current) {
+            mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+            mediaStreamRef.current = null;
+          }
+          mediaRecorderRef.current = null;
+          setParseError('توقف ضبط صدا با خطا مواجه شد. لطفاً دوباره تلاش کنید.');
+        }
       }
       return;
     }
@@ -230,12 +276,34 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
       typeof navigator.mediaDevices.getUserMedia !== 'function' ||
       typeof MediaRecorder === 'undefined'
     ) {
-      setParseError('مرورگر شما از قابلیت ضبط صدا پشتیبانی نمی‌کند.');
+      setParseError('مرورگر شما از قابلیت ضبط صدا پشتیبانی نمی‌کند. می‌توانید از گزینه «بارگذاری فایل صوتی» در بخش ابزار استفاده کنید.');
       return;
     }
 
+    isStartingRecordingRef.current = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (constraintErr) {
+        const name = constraintErr instanceof DOMException ? constraintErr.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'NotFoundError') {
+          throw constraintErr;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+
+      if (isUnmountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
       mediaStreamRef.current = stream;
 
       const candidateMimeTypes = [
@@ -250,9 +318,14 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
           (type) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(type)
         ) || '';
 
-      const recorder = chosenMimeType
-        ? new MediaRecorder(stream, { mimeType: chosenMimeType })
-        : new MediaRecorder(stream);
+      let recorder: MediaRecorder;
+      try {
+        recorder = chosenMimeType
+          ? new MediaRecorder(stream, { mimeType: chosenMimeType })
+          : new MediaRecorder(stream);
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
 
       mediaRecorderRef.current = recorder;
       audioChunksRef.current = [];
@@ -297,7 +370,8 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         }
       };
 
-      recorder.start();
+      // Use 500ms timeslice so chunks flush continuously across all browsers/iframes
+      recorder.start(500);
       setRecordingSeconds(0);
       setIsRecordingAudio(true);
       recordingTimerRef.current = window.setInterval(() => {
@@ -309,13 +383,15 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         mediaStreamRef.current = null;
       }
       const errName = err instanceof DOMException ? err.name : '';
-      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-        setParseError('دسترسی به میکروفون رد شد. لطفاً مجوز میکروفون را در مرورگر فعال کنید.');
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
+        setParseError('دسترسی به میکروفون مسدود است. لطفاً مجوز میکروفون مرورگر را فعال کنید یا از گزینه «فایل صوتی» در بخش ابزار استفاده نمایید.');
       } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-        setParseError('میکروفونی روی دستگاه شما شناسایی نشد.');
+        setParseError('میکروفونی روی دستگاه شما شناسایی نشد. می‌توانید فایل صوتی ضبط‌شده را از بخش ابزار بارگذاری کنید.');
       } else {
-        setParseError('امکان دسترسی به میکروفون فراهم نشد. لطفاً تنظیمات مرورگر را بررسی کنید.');
+        setParseError('امکان شروع ضبط صدا فراهم نشد. لطفاً مجوز میکروفون مرورگر را بررسی کنید یا از بخش ابزار فایل صوتی بارگذاری نمایید.');
       }
+    } finally {
+      isStartingRecordingRef.current = false;
     }
   };
 
@@ -332,6 +408,9 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
     selectedSmartTarget === 'all'
       ? 'کل صورت‌جلسه'
       : SMART_CONVERT_TOPICS.find((t) => t.id === selectedSmartTarget)?.label || 'بخش انتخابی';
+
+  selectedSmartTargetRef.current = selectedSmartTarget;
+  selectedSmartTargetLabelRef.current = selectedSmartTargetLabel;
 
   const smoothScrollToElement = (
     el: HTMLElement,
@@ -792,27 +871,35 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900" style={{ fontSize: '14.75px' }}>تبدیل هوشمند یادداشت خام</h3>
           <div className="flex items-center gap-2">
-            {!showConverterTools && (isRecordingAudio || isTranscribingAudio) && (
+            {!showConverterTools && (
               <button
                 type="button"
-                disabled={isTranscribingAudio}
+                disabled={isTranscribingAudio || isParsing}
                 onClick={() => void handleToggleAudioRecording()}
-                style={{ fontSize: '11px' }}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-semibold transition-colors whitespace-nowrap ${
+                style={{ fontSize: '11.5px' }}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-semibold transition-colors whitespace-nowrap disabled:opacity-60 ${
                   isRecordingAudio
                     ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100'
-                    : 'border-blue-200 bg-blue-50 text-blue-800'
+                    : isTranscribingAudio
+                      ? 'border-blue-300 bg-blue-50 text-blue-800'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-900'
                 }`}
               >
                 {isTranscribingAudio ? (
                   <>
-                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     تحلیل صدا...
+                  </>
+                ) : isRecordingAudio ? (
+                  <>
+                    <span className="h-2 w-2 rounded-full bg-red-600 animate-pulse" />
+                    <Square className="w-3 h-3 fill-current" />
+                    توقف ضبط ({formatRecordingDuration(recordingSeconds)})
                   </>
                 ) : (
                   <>
-                    <span className="h-2 w-2 rounded-full bg-red-600 animate-pulse" />
-                    توقف ضبط ({formatRecordingDuration(recordingSeconds)})
+                    <Mic className="w-3.5 h-3.5" />
+                    ضبط صدا
                   </>
                 )}
               </button>
@@ -851,6 +938,13 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
               accept=".txt,.md,.docx"
               className="hidden"
               onChange={handleFileImport}
+            />
+            <input
+              ref={audioFileInputRef}
+              type="file"
+              accept="audio/*,.mp3,.wav,.m4a,.ogg,.webm"
+              className="hidden"
+              onChange={(e) => void handleAudioFileImport(e)}
             />
           </div>
         </div>
@@ -896,13 +990,23 @@ export const ContentEditorPanel: React.FC<ContentEditorPanelProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={isRecordingAudio || isTranscribingAudio || isParsing}
+                  onClick={() => audioFileInputRef.current?.click()}
+                  style={{ fontSize: '11.5px' }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50/70 px-2.5 py-1 font-medium text-slate-700 hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  فایل صوتی
+                </button>
+                <button
+                  type="button"
                   disabled={isRecordingAudio || isTranscribingAudio}
                   onClick={() => fileInputRef.current?.click()}
                   style={{ fontSize: '11.5px' }}
                   className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-50/70 px-2.5 py-1 font-medium text-slate-700 hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap"
                 >
                   <FileUp className="w-3.5 h-3.5" />
-                  بارگذاری فایل (.docx / .txt)
+                  فایل متنی (.docx / .txt)
                 </button>
               </div>
             </div>

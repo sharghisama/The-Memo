@@ -31,17 +31,14 @@ function normalizeAnyStringsToPersian<T>(value: T): T {
   return value;
 }
 
-function createAiClient(
-  apiKey: string | undefined,
-  apiVersion = 'v1beta'
-): GoogleGenAI {
+function createAiClient(apiKey: string | undefined, apiVersion?: string): GoogleGenAI {
   const key = (apiKey || '').trim();
   if (!key) {
     throw new Error('کلید API جمنای (GEMINI_API_KEY) در تنظیمات سرور تعریف نشده است.');
   }
   return new GoogleGenAI({
     apiKey: key,
-    apiVersion,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -79,7 +76,8 @@ function parseModelJson<T>(rawText: string): T {
   }
 }
 
-const FIXED_TEXT_MODEL = 'gemini-3.1-flash-lite';
+const PRIMARY_TEXT_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
 
 function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -102,6 +100,7 @@ function isTransientAiError(err: unknown): boolean {
     msg.includes('AI_REQUEST_TIMEOUT') ||
     msg.includes('504') ||
     msg.includes('502') ||
+    msg.includes('500') ||
     msg.includes('INTERNAL') ||
     msg.includes('ECONNRESET') ||
     msg.includes('ETIMEDOUT') ||
@@ -134,7 +133,15 @@ async function nextWithTimeout<T>(
   }
 }
 
-async function generateTextViaStream(
+function resolveThinkingLevelForModel(model: string, requested: ThinkingLevel): ThinkingLevel {
+  // gemini-4-* does not support ThinkingLevel.MINIMAL (returns 400)
+  if (model.startsWith('gemini-4-') && requested === ThinkingLevel.MINIMAL) {
+    return ThinkingLevel.LOW;
+  }
+  return requested;
+}
+
+async function generateTextWithModel(
   ai: GoogleGenAI,
   params: {
     model: string;
@@ -143,55 +150,24 @@ async function generateTextViaStream(
     thinkingLevel: ThinkingLevel;
     responseMimeType: string;
     responseSchema: Record<string, unknown>;
-    firstChunkTimeoutMs: number;
-    idleChunkTimeoutMs: number;
     totalTimeoutMs: number;
   }
 ): Promise<string> {
-  const startedAt = Date.now();
-  const stream = await nextWithTimeout(
-    ai.models.generateContentStream({
+  const effectiveThinkingLevel = resolveThinkingLevelForModel(params.model, params.thinkingLevel);
+  const response = await nextWithTimeout(
+    ai.models.generateContent({
       model: params.model,
       contents: params.contents,
       config: {
         systemInstruction: params.systemInstruction,
-        thinkingConfig: { thinkingLevel: params.thinkingLevel },
+        thinkingConfig: { thinkingLevel: effectiveThinkingLevel },
         responseMimeType: params.responseMimeType,
         responseSchema: params.responseSchema,
       },
     }),
-    params.firstChunkTimeoutMs
+    params.totalTimeoutMs
   );
-
-  const iterator = stream[Symbol.asyncIterator]();
-  const parts: string[] = [];
-  let gotFirstChunk = false;
-
-  while (true) {
-    const elapsed = Date.now() - startedAt;
-    const remainingTotal = params.totalTimeoutMs - elapsed;
-    if (remainingTotal <= 0) {
-      throw new Error('AI_REQUEST_TIMEOUT');
-    }
-
-    const stepTimeout = Math.min(
-      gotFirstChunk ? params.idleChunkTimeoutMs : params.firstChunkTimeoutMs,
-      remainingTotal
-    );
-
-    const nextResult = await nextWithTimeout(iterator.next(), stepTimeout);
-    if (nextResult.done) {
-      break;
-    }
-
-    gotFirstChunk = true;
-    const chunkText = nextResult.value?.text;
-    if (typeof chunkText === 'string' && chunkText.length > 0) {
-      parts.push(chunkText);
-    }
-  }
-
-  return parts.join('');
+  return response.text ?? '';
 }
 
 async function generateContentWithFallback(
@@ -207,30 +183,32 @@ async function generateContentWithFallback(
     totalTimeoutMs?: number;
   }
 ): Promise<{ text: string }> {
-  const firstChunkTimeoutMs = options.firstChunkTimeoutMs ?? 35000;
-  const idleChunkTimeoutMs = options.idleChunkTimeoutMs ?? 30000;
-  const totalTimeoutMs = options.totalTimeoutMs ?? 100000;
+  const totalTimeoutMs = options.totalTimeoutMs ?? 90000;
 
-  const retryDelaysMs = [0, 800, 1800];
+  const attempts: Array<{ model: string; delayMs: number; timeoutMs: number }> = [
+    { model: PRIMARY_TEXT_MODEL, delayMs: 0, timeoutMs: Math.min(totalTimeoutMs, 45000) },
+    { model: FALLBACK_TEXT_MODEL, delayMs: 400, timeoutMs: Math.min(totalTimeoutMs, 45000) },
+    { model: PRIMARY_TEXT_MODEL, delayMs: 1200, timeoutMs: Math.min(totalTimeoutMs, 45000) },
+    { model: FALLBACK_TEXT_MODEL, delayMs: 2000, timeoutMs: Math.min(totalTimeoutMs, 45000) },
+    { model: PRIMARY_TEXT_MODEL, delayMs: 3000, timeoutMs: Math.min(totalTimeoutMs, 45000) },
+  ];
+
   let lastError: unknown;
 
-  for (let i = 0; i < retryDelaysMs.length; i += 1) {
-    const delayBeforeMs = retryDelaysMs[i];
-    if (delayBeforeMs > 0) {
-      await sleep(delayBeforeMs);
+  for (const attempt of attempts) {
+    if (attempt.delayMs > 0) {
+      await sleep(attempt.delayMs);
     }
 
     try {
-      const text = await generateTextViaStream(ai, {
-        model: FIXED_TEXT_MODEL,
+      const text = await generateTextWithModel(ai, {
+        model: attempt.model,
         contents: options.contents,
         systemInstruction: options.systemInstruction,
         thinkingLevel: options.thinkingLevel,
         responseMimeType: options.responseMimeType,
         responseSchema: options.responseSchema,
-        firstChunkTimeoutMs,
-        idleChunkTimeoutMs,
-        totalTimeoutMs,
+        totalTimeoutMs: attempt.timeoutMs,
       });
 
       if (!text.trim()) {
@@ -240,8 +218,17 @@ async function generateContentWithFallback(
     } catch (err: unknown) {
       lastError = err;
       const msg = extractErrorMessage(err);
-      const transient = isTransientAiError(err) || msg.includes('EMPTY_MODEL_RESPONSE');
-      if (!transient) {
+      const upper = msg.toUpperCase();
+      const canRetryOrFallback =
+        isTransientAiError(err) ||
+        msg.includes('EMPTY_MODEL_RESPONSE') ||
+        upper.includes('NOT_FOUND') ||
+        upper.includes('"CODE":404');
+      console.warn(
+        `AI attempt failed on model=${attempt.model}:`,
+        msg.slice(0, 260)
+      );
+      if (!canRetryOrFallback) {
         throw err;
       }
     }
@@ -372,11 +359,9 @@ export async function parseMinutesWithAi(
     const response = await generateContentWithFallback(ai, {
       contents: `متن صورت‌جلسه جهت تبدیل به ساختار استاندارد (بدون خلاصه‌سازی شرح و گزارش‌ها، با تفکیک مصوبات از پیگیری اقدامات و تبدیل تمامی اعداد به فارسی):\n\n${rawText}`,
       systemInstruction,
-      thinkingLevel: ThinkingLevel.MINIMAL,
+      thinkingLevel: ThinkingLevel.LOW,
       responseMimeType: 'application/json',
-      firstChunkTimeoutMs: 35000,
-      idleChunkTimeoutMs: 30000,
-      totalTimeoutMs: 100000,
+      totalTimeoutMs: 90000,
       responseSchema: {
         type: Type.OBJECT,
         properties: {
@@ -503,10 +488,8 @@ export async function parseActionsWithAi(
 - deadline: مهلت یا تاریخ انجام با اعداد فارسی ۰ تا ۹ (اگر در متن ذکر نشده "" بگذارید)
 - status: فقط یکی از مقادیر "مصوب"، "در حال پیگیری" یا "نیاز به بررسی" (پیش‌فرض: "مصوب")
 تمامی اعداد در خروجی باید حتماً به فارسی (۰ تا ۹) تبدیل شوند.`,
-      thinkingLevel: ThinkingLevel.MINIMAL,
+      thinkingLevel: ThinkingLevel.LOW,
       responseMimeType: 'application/json',
-      firstChunkTimeoutMs: 30000,
-      idleChunkTimeoutMs: 25000,
       totalTimeoutMs: 75000,
       responseSchema: {
         type: Type.ARRAY,
@@ -829,8 +812,14 @@ function normalizeAudioMimeType(rawMimeType: unknown): string {
     return 'audio/webm';
   }
   const base = rawMimeType.split(';')[0].trim().toLowerCase();
-  if (base === 'audio/x-m4a' || base === 'audio/m4a') {
+  if (base === 'audio/x-m4a' || base === 'audio/m4a' || base === 'video/mp4') {
     return 'audio/mp4';
+  }
+  if (base === 'video/webm') {
+    return 'audio/webm';
+  }
+  if (base === 'audio/x-wav' || base === 'audio/wave') {
+    return 'audio/wav';
   }
   if (ALLOWED_AUDIO_MIME_TYPES.has(base)) {
     return base;
@@ -860,21 +849,27 @@ async function refineTranscriptForMinutes(
 ۴. اگر گوینده به چند نکته، بند، مصوبه یا اقدام جداگانه اشاره کرده است، آن‌ها را با خط جدید و ساختار تمیز و خوانا تفکیک کن تا مرحله بعدی (تبدیل هوشمند به ساختار صورت‌جلسه) با بیشترین دقت انجام شود.
 ۵. فقط و فقط متن نهاییِ پالایش‌شده را برگردان. هیچ مقدمه، توضیح، برچسب، نقل‌قول اضافه یا نشانه‌گذاری Markdown (مانند ** یا # یا \`\`\`) ننویس.${sectionHint}`;
 
-  const retryDelaysMs = [0, 700];
+  const refineAttempts: Array<{ model: string; delayMs: number }> = [
+    { model: PRIMARY_TEXT_MODEL, delayMs: 0 },
+    { model: FALLBACK_TEXT_MODEL, delayMs: 400 },
+    { model: FALLBACK_TEXT_MODEL, delayMs: 1000 },
+  ];
   let lastError: unknown;
 
-  for (let i = 0; i < retryDelaysMs.length; i += 1) {
-    if (retryDelaysMs[i] > 0) {
-      await sleep(retryDelaysMs[i]);
+  for (const attempt of refineAttempts) {
+    if (attempt.delayMs > 0) {
+      await sleep(attempt.delayMs);
     }
     try {
       const response = await nextWithTimeout(
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: attempt.model,
           contents: `متن خام پیاده‌شده از صدای ضبط‌شده:\n${cleanedRaw}`,
           config: {
             systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            thinkingConfig: {
+              thinkingLevel: resolveThinkingLevelForModel(attempt.model, ThinkingLevel.LOW),
+            },
           },
         }),
         45000
@@ -925,6 +920,7 @@ export async function transcribeAudioWithAi(
         ? body.targetSectionLabel.trim().slice(0, 80)
         : '';
     const ai = createAiClient(apiKey);
+    const aiV1Beta = createAiClient(apiKey, 'v1beta');
 
     const audioPart = {
       inlineData: {
@@ -933,27 +929,33 @@ export async function transcribeAudioWithAi(
       },
     };
 
-    // Stage 1: Accurate speech-to-text transcription using gemini-3.5-transcribe
-    const retryDelaysMs = [0, 800, 1800];
+    const transcribePrompt =
+      'Transcribe this audio accurately. Output only the spoken words with proper punctuation and no extra commentary or markdown. If the speech is Persian (Farsi), write natural Persian script.';
+
+    // Stage 1: Accurate speech-to-text transcription using gemini-3.5-transcribe (v1beta) with text-model fallbacks
+    const transcribeAttempts: Array<{ model: string; client: GoogleGenAI; delayMs: number }> = [
+      { model: 'gemini-3.5-transcribe', client: aiV1Beta, delayMs: 0 },
+      { model: 'gemini-3.5-transcribe', client: aiV1Beta, delayMs: 700 },
+      { model: PRIMARY_TEXT_MODEL, client: ai, delayMs: 400 },
+      { model: FALLBACK_TEXT_MODEL, client: ai, delayMs: 500 },
+    ];
     let lastError: unknown;
     let rawTranscript = '';
 
-    for (let i = 0; i < retryDelaysMs.length; i += 1) {
-      if (retryDelaysMs[i] > 0) {
-        await sleep(retryDelaysMs[i]);
+    for (const attempt of transcribeAttempts) {
+      if (attempt.delayMs > 0) {
+        await sleep(attempt.delayMs);
       }
       try {
         const response = await nextWithTimeout(
-          ai.models.generateContent({
-            model: 'gemini-3.5-transcribe',
+          attempt.client.models.generateContent({
+            model: attempt.model,
             contents: {
-              parts: [
-                audioPart,
-                {
-                  text: 'Transcribe this audio accurately. Output only the spoken words with proper punctuation and no extra commentary or markdown. If the speech is Persian (Farsi), write natural Persian script.',
-                },
-              ],
+              parts: [audioPart, { text: transcribePrompt }],
             },
+            ...(attempt.model === PRIMARY_TEXT_MODEL
+              ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
+              : {}),
           }),
           60000
         );
@@ -962,7 +964,13 @@ export async function transcribeAudioWithAi(
         break;
       } catch (err: unknown) {
         lastError = err;
-        if (!isTransientAiError(err)) {
+        const msg = extractErrorMessage(err);
+        const upper = msg.toUpperCase();
+        console.warn(
+          `Audio transcribe attempt failed on model=${attempt.model} (mime=${mimeType}):`,
+          msg.slice(0, 260)
+        );
+        if (upper.includes('API_KEY_INVALID') || upper.includes('PERMISSION_DENIED') || upper.includes('"CODE":403')) {
           throw err;
         }
       }

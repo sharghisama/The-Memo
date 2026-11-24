@@ -92,6 +92,7 @@ interface GroupManagementPanelProps {
   onStartMinutesForGroup: (group: MeetingGroup) => void;
   onOpenGroupAnalysis: (group: MeetingGroup) => void;
   onOpenMinutes: (file: SavedMinutesFile) => void;
+  initialSelectedGroupId?: string | null;
 }
 
 export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
@@ -113,11 +114,14 @@ export const GroupManagementPanel: React.FC<GroupManagementPanelProps> = ({
   onStartMinutesForGroup,
   onOpenGroupAnalysis,
   onOpenMinutes,
+  initialSelectedGroupId,
 }) => {
   const normalizedMyEmail = normalizeEmail(currentUserEmail);
   const myDisplayName = toPersianDigits(currentUserName || currentUserEmail || 'خودم');
 
-  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(
+    () => initialSelectedGroupId || null
+  );
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [isDesktopLayout, setIsDesktopLayout] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true

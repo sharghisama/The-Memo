@@ -99,6 +99,16 @@ interface PendingNavigationAction {
   action: () => void;
 }
 
+interface SavedDocumentState {
+  minutes: MeetingMinutesData;
+  template: TemplateConfig;
+  collab: MinutesCollabSettings;
+}
+
+function cloneDocumentState(state: SavedDocumentState): SavedDocumentState {
+  return JSON.parse(JSON.stringify(state)) as SavedDocumentState;
+}
+
 const STORAGE_KEYS = {
   data: 'sooratjalase_minutes_v3',
   config: 'sooratjalase_config_v3',
@@ -299,6 +309,13 @@ export default function App() {
   const [savedSnapshot, setSavedSnapshot] = useState<string>(() =>
     serializeDocumentSnapshot(minutesData, templateConfig, EMPTY_COLLAB)
   );
+  const lastSavedDocumentRef = useRef<SavedDocumentState>(
+    cloneDocumentState({
+      minutes: minutesData,
+      template: templateConfig,
+      collab: EMPTY_COLLAB,
+    })
+  );
   const [dismissedPromptSnapshot, setDismissedPromptSnapshot] = useState<string | null>(null);
   const [pendingNavigation, setPendingNavigation] = useState<PendingNavigationAction | null>(null);
   const syncedActiveFileIdRef = useRef<string | null>(null);
@@ -372,6 +389,7 @@ export default function App() {
     groupId: string;
     nonce: number;
   } | null>(null);
+  const [preferredGroupId, setPreferredGroupId] = useState<string | null>(null);
   const [filesTabNonce, setFilesTabNonce] = useState<number>(0);
   const [filesDefaultStatusFilter, setFilesDefaultStatusFilter] = useState<'all' | 'open' | 'closed'>('open');
   const [filesDefaultArchiveMode, setFilesDefaultArchiveMode] = useState<boolean>(false);
@@ -554,15 +572,69 @@ export default function App() {
     config: TemplateConfig,
     collab: MinutesCollabSettings
   ) => {
+    lastSavedDocumentRef.current = cloneDocumentState({
+      minutes: data,
+      template: config,
+      collab,
+    });
     setSavedSnapshot(serializeDocumentSnapshot(data, config, collab));
     setDismissedPromptSnapshot(null);
+  };
+
+  const revertToLastSavedState = () => {
+    if (activeFile) {
+      const savedMinutes = normalizeMeetingMinutesDigits(activeFile.minutesData);
+      const savedTemplate = normalizeConfig(activeFile.templateConfig);
+      const savedCollab: MinutesCollabSettings =
+        activeFile.source === 'shared'
+          ? {
+              groupId: activeFile.groupId,
+              groupName: activeFile.groupName,
+              chairpersonEmail: activeFile.chairpersonEmail,
+              chairpersonName: activeFile.chairpersonName,
+              participants: activeFile.participants,
+            }
+          : {
+              groupId: '',
+              groupName: '',
+              chairpersonEmail: '',
+              chairpersonName: '',
+              participants: userEmail
+                ? [{ email: userEmail, name: toPersianDigits(user?.displayName || userEmail) }]
+                : [],
+            };
+      latestMinutesRef.current = savedMinutes;
+      latestTemplateRef.current = savedTemplate;
+      latestCollabRef.current = savedCollab;
+      setMinutesData(savedMinutes);
+      setTemplateConfig(savedTemplate);
+      setDraftCollab(savedCollab);
+      markSnapshotClean(savedMinutes, savedTemplate, savedCollab);
+      return;
+    }
+
+    const restored = cloneDocumentState(lastSavedDocumentRef.current);
+    latestMinutesRef.current = restored.minutes;
+    latestTemplateRef.current = restored.template;
+    latestCollabRef.current = restored.collab;
+    setMinutesData(restored.minutes);
+    setTemplateConfig(restored.template);
+    setDraftCollab(restored.collab);
+    if (savedSnapshot === '') {
+      setDismissedPromptSnapshot(
+        serializeDocumentSnapshot(restored.minutes, restored.template, restored.collab)
+      );
+    } else {
+      markSnapshotClean(restored.minutes, restored.template, restored.collab);
+    }
   };
 
   const guardLeaveEditor = (
     action: () => void,
     options?: { forcePromptIfDirty?: boolean; customMessage?: string }
   ) => {
-    const isProtectedSection = activeTab === 'content' || activeTab === 'members';
+    const isProtectedSection =
+      activeTab === 'content' || activeTab === 'members' || activeTab === 'saved';
     const shouldPrompt =
       hasUnsavedChanges &&
       (options?.forcePromptIfDirty
@@ -574,7 +646,12 @@ export default function App() {
       return;
     }
 
-    const sectionLabel = activeTab === 'members' ? 'اعضای جلسه' : 'محتوای صورت‌جلسه';
+    const sectionLabel =
+      activeTab === 'members'
+        ? 'اعضای جلسه'
+        : activeTab === 'saved'
+          ? 'قالب صورت‌جلسه'
+          : 'محتوای صورت‌جلسه';
     setPendingNavigation({
       sectionLabel,
       customMessage: options?.customMessage,
@@ -748,8 +825,7 @@ export default function App() {
     setActiveFileId(found.id);
     setDraftCollab(nextCollab);
     syncedActiveFileIdRef.current = found.id;
-    setSavedSnapshot(serializeDocumentSnapshot(nextMinutes, nextTemplate, nextCollab));
-    setDismissedPromptSnapshot(null);
+    markSnapshotClean(nextMinutes, nextTemplate, nextCollab);
 
     let wantsConfirm = false;
     try {
@@ -1006,8 +1082,7 @@ export default function App() {
       if (isInitialHydration) {
         syncedActiveFileIdRef.current = activeFile.id;
         setDraftCollab(nextCollab);
-        setSavedSnapshot(serializeDocumentSnapshot(fileMinutes, fileTemplate, nextCollab));
-        setDismissedPromptSnapshot(null);
+        markSnapshotClean(fileMinutes, fileTemplate, nextCollab);
       } else {
         const localMinutesKey = JSON.stringify(
           sanitizeMinutesDataForFirestore(latestMinutesRef.current)
@@ -1042,20 +1117,14 @@ export default function App() {
           setDraftCollab(nextCollab);
           setMinutesData(fileMinutes);
           setTemplateConfig(fileTemplate);
-          setSavedSnapshot(serializeDocumentSnapshot(fileMinutes, fileTemplate, nextCollab));
+          markSnapshotClean(fileMinutes, fileTemplate, nextCollab);
         } else if (
           localMinutesKey === cloudMinutesKey &&
           localTemplateKey === cloudTemplateKey &&
           localCollabKey === cloudCollabKey
         ) {
           setDraftCollab(nextCollab);
-          setSavedSnapshot(
-            serializeDocumentSnapshot(
-              latestMinutesRef.current,
-              latestTemplateRef.current,
-              nextCollab
-            )
-          );
+          markSnapshotClean(latestMinutesRef.current, latestTemplateRef.current, nextCollab);
         }
       }
     } else if (activeFile && activeFile.source === 'personal') {
@@ -1074,8 +1143,7 @@ export default function App() {
             : [],
         };
         setDraftCollab(personalCollab);
-        setSavedSnapshot(serializeDocumentSnapshot(fileMinutes, fileTemplate, personalCollab));
-        setDismissedPromptSnapshot(null);
+        markSnapshotClean(fileMinutes, fileTemplate, personalCollab);
       }
     } else {
       setActiveCollabMinutesId(null);
@@ -1876,11 +1944,12 @@ export default function App() {
         ? [{ email: userEmail, name: toPersianDigits(user?.displayName || userEmail) }]
         : [],
     };
+    const nextTemplate = latestTemplateRef.current;
     setActiveFileId(null);
     syncedActiveFileIdRef.current = null;
     setMinutesData(EMPTY_MINUTES_DATA);
     setDraftCollab(nextCollab);
-    markSnapshotClean(EMPTY_MINUTES_DATA, templateConfig, nextCollab);
+    markSnapshotClean(EMPTY_MINUTES_DATA, nextTemplate, nextCollab);
     setActiveTab('content');
   };
 
@@ -1896,9 +1965,7 @@ export default function App() {
     const myName = toPersianDigits(user?.displayName || userEmail || 'دبیر جلسه');
     const todayPersian = toPersianDigits(new Intl.DateTimeFormat('fa-IR').format(new Date()));
 
-    setActiveFileId(null);
-    syncedActiveFileIdRef.current = null;
-    setDraftCollab({
+    const nextCollab: MinutesCollabSettings = {
       groupId: group.id,
       groupName: group.name,
       chairpersonEmail: '',
@@ -1907,33 +1974,40 @@ export default function App() {
         email: normalizeEmail(m.email),
         name: toPersianDigits(m.name || ''),
       })),
+    };
+    const nextTemplate = normalizeConfig(group.defaultTemplateConfig || DEFAULT_TEMPLATE_CONFIG);
+    const nextMinutes = normalizeMeetingMinutesDigits({
+      ...EMPTY_MINUTES_DATA,
+      title: `صورت‌جلسه ${group.name}`,
+      date: todayPersian,
+      chairperson: '',
+      secretary: myName,
+      attendees: group.members.map((m, idx) => ({
+        id: `att-${Date.now()}-${idx}`,
+        name: toPersianDigits(m.name || m.email),
+        role: normalizeEmail(m.email) === userEmail ? 'دبیر جلسه' : 'عضو گروه',
+        email: normalizeEmail(m.email),
+        status: 'present' as const,
+        present: true,
+      })),
+      signatories: group.members.map((m, idx) => ({
+        id: `sig-${Date.now()}-${idx}`,
+        name: toPersianDigits(m.name || m.email),
+        role: normalizeEmail(m.email) === userEmail ? 'دبیر جلسه' : 'عضو',
+        email: normalizeEmail(m.email),
+      })),
     });
-    setTemplateConfig(
-      normalizeConfig(group.defaultTemplateConfig || DEFAULT_TEMPLATE_CONFIG)
-    );
-    setMinutesData(
-      normalizeMeetingMinutesDigits({
-        ...EMPTY_MINUTES_DATA,
-        title: `صورت‌جلسه ${group.name}`,
-        date: todayPersian,
-        chairperson: '',
-        secretary: myName,
-        attendees: group.members.map((m, idx) => ({
-          id: `att-${Date.now()}-${idx}`,
-          name: toPersianDigits(m.name || m.email),
-          role: normalizeEmail(m.email) === userEmail ? 'دبیر جلسه' : 'عضو گروه',
-          email: normalizeEmail(m.email),
-          status: 'present' as const,
-          present: true,
-        })),
-        signatories: group.members.map((m, idx) => ({
-          id: `sig-${Date.now()}-${idx}`,
-          name: toPersianDigits(m.name || m.email),
-          role: normalizeEmail(m.email) === userEmail ? 'دبیر جلسه' : 'عضو',
-          email: normalizeEmail(m.email),
-        })),
-      })
-    );
+
+    setActiveFileId(null);
+    syncedActiveFileIdRef.current = null;
+    setDraftCollab(nextCollab);
+    setTemplateConfig(nextTemplate);
+    setMinutesData(nextMinutes);
+    lastSavedDocumentRef.current = cloneDocumentState({
+      minutes: nextMinutes,
+      template: nextTemplate,
+      collab: nextCollab,
+    });
     setSavedSnapshot('');
     setDismissedPromptSnapshot(null);
     setActiveTab('content');
@@ -2781,10 +2855,12 @@ export default function App() {
               onDeleteGroup={deleteGroup}
               onStartMinutesForGroup={handleStartMinutesForGroup}
               onOpenGroupAnalysis={(group) => {
+                setPreferredGroupId(group.id);
                 setAnalysisScopeRequest({ groupId: group.id, nonce: Date.now() });
                 setActiveTab('analysis');
               }}
               onOpenMinutes={handleOpenCloudFile}
+              initialSelectedGroupId={preferredGroupId}
             />
           ) : (
             <AnalysisWorkspace
@@ -2797,6 +2873,13 @@ export default function App() {
               files={cloudFiles}
               filesLoading={filesLoading}
               onOpenMinutes={handleOpenCloudFile}
+              onBack={(currentGroupId) => {
+                if (currentGroupId) {
+                  setPreferredGroupId(currentGroupId);
+                }
+                setAnalysisScopeRequest(null);
+                setActiveTab('groups');
+              }}
               initialGroupScopeRequest={analysisScopeRequest}
             />
           )
@@ -3200,9 +3283,7 @@ export default function App() {
           const pending = pendingNavigation;
           setPendingNavigation(null);
           if (!pending) return;
-          if (!pending.forcePromptIfDirty) {
-            setDismissedPromptSnapshot(currentSnapshot);
-          }
+          revertToLastSavedState();
           pending.action();
         }}
         onCancel={() => {
